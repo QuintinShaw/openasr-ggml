@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "ggml-metal.h"
 #include <stdio.h>
+static bool never_abort(void * data) { (void) data; return false; }
+
 int main(void) {
     struct ggml_init_params params = { .mem_size = 2 * 1024 * 1024, .mem_buffer = NULL, .no_alloc = true };
     struct ggml_context * ctx = ggml_init(params);
@@ -26,8 +28,12 @@ int main(void) {
     if (!buffer) return 2;
     enum ggml_status status = ggml_backend_graph_compute(backend, graph);
     printf("direct oversized graph status: %d\n", status);
+    struct ggml_backend_graph_cancel_capability capability = {0};
+    enum ggml_status abort_status = ggml_backend_graph_compute_with_abort(
+        backend, graph, never_abort, NULL, &capability);
+    printf("direct oversized graph with abort callback status: %d\n", abort_status);
     ggml_backend_buffer_free(buffer);
     ggml_backend_free(backend);
     ggml_free(ctx);
-    return status == GGML_STATUS_SUCCESS ? 1 : 0;
+    return status == GGML_STATUS_SUCCESS || abort_status == GGML_STATUS_SUCCESS ? 1 : 0;
 }
