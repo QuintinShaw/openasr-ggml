@@ -224,6 +224,12 @@ kernel void kernel_unary_impl(
             dst_ptr[i0] = ggml_metal_unary_cast<T>(trunc(x));
         }
 
+        if (FC_OP == OP_UNARY_NUM_SWOOSH) {
+            const TC shifted = x - TC(args.slope);
+            const TC softplus = select(ggml_metal_log1p(precise::exp(shifted)), shifted, shifted > TC(20.0f));
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(softplus - TC(args.bias) * x - TC(args.scale));
+        }
+
         if (FC_OP == OP_UNARY_NUM_XIELU) {
             const TC xi      = x;
             const TC gate    = TC(xi > TC(0.0f));

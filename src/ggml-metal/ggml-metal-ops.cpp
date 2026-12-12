@@ -11,6 +11,7 @@
 #include "ggml-metal-tuning.h"
 
 #include <cassert>
+#include <cinttypes>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -152,6 +153,19 @@ void ggml_metal_op_free(ggml_metal_op_t ctx) {
     delete ctx;
 }
 
+void ggml_metal_op_set_cancel_buffers(
+        ggml_metal_op_t ctx,
+        struct ggml_metal_buffer_id abort_flag,
+        struct ggml_metal_buffer_id indirect_args) {
+    auto gate_pipeline = ggml_metal_library_compile_pipeline(
+        ctx->lib,
+        "kernel_openasr_cancel_dispatch",
+        "kernel_openasr_cancel_dispatch",
+        nullptr);
+    assert(gate_pipeline.pipeline != nullptr);
+    ggml_metal_encoder_set_cancel_buffers(ctx->enc, gate_pipeline, abort_flag, indirect_args);
+}
+
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
 }
@@ -212,7 +226,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     if (!ggml_metal_device_supports_op(ctx->dev, node)) {
         GGML_LOG_ERROR("%s: error: unsupported op '%s'\n", __func__, ggml_op_desc(node));
-        GGML_ABORT("unsupported op");
+        return 0;
     }
 
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -528,7 +542,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         default:
             {
                 GGML_LOG_ERROR("%s: error: node %3d, op = %8s not implemented\n", __func__, idx, ggml_op_name(node->op));
-                GGML_ABORT("fatal error");
+                return 0;
             }
     }
 
@@ -897,6 +911,12 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         args.scale = ggml_get_op_params_f32(op, 2); // alpha_p
         args.bias  = ggml_get_op_params_f32(op, 3); // beta
         args.val   = ggml_get_op_params_f32(op, 4); // eps
+    }
+
+    if (op->op == GGML_OP_UNARY && ggml_get_unary_op(op) == GGML_UNARY_OP_SWOOSH) {
+        args.slope = ggml_get_op_params_f32(op, 1); // offset
+        args.scale = ggml_get_op_params_f32(op, 2); // shift
+        args.bias  = ggml_get_op_params_f32(op, 3); // linear_scale
     }
 
     auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op);
@@ -3321,14 +3341,20 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
-    // use vec kernel if the batch size is small and if the head size is supported
-    return (ne01 < 20) && (ne00 % 32 == 0);
+    const bool precise_q8 = op->src[1]->type == GGML_TYPE_Q8_0 &&
+            ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32;
+
+    // The precise Q8 implementation lives in the regular matrix kernel. Keep
+    // narrow-query precise calls there as well so precision never depends on
+    // the query-count dispatch threshold.
+    return !precise_q8 && (ne01 < 20) && (ne00 % 32 == 0);
 }
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/27390
 // dequantize the quantized KV cache to F16 before running the F16 flash attention kernels
 static bool ggml_metal_op_flash_attn_ext_use_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    if (op->src[1]->type == GGML_TYPE_Q8_0 && ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) return false;
 
     // depending on compute/bandwidth ratio, dequant to f16 kv is not always beneficial
     // ref: https://github.com/ggml-org/llama.cpp/pull/27390#issuecomment-5355152767
@@ -3353,6 +3379,7 @@ static bool ggml_metal_op_flash_attn_ext_use_kv_f16(const ggml_tensor * op) {
 
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    if (op->src[1]->type == GGML_TYPE_Q8_0 && ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) return false;
 
     if (!has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return false;
@@ -3400,6 +3427,7 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    if (op->src[1]->type == GGML_TYPE_Q8_0 && ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) return 0;
 
     // K/V row lists are handled by the dense kernels, not by the sparse path
     if (op->src[5] != nullptr) {
@@ -3720,8 +3748,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const int64_t ne11_attn = has_rows ? kv_rows->ne[0] : ne11;
 
     // the row lists are padded by the KV cache to a multiple of 256, so the pad path never triggers
-    GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0);
-    GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0);
+    if (has_rows && (ne11_attn % OP_FLASH_ATTN_EXT_NCPSG != 0 ||
+                     ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG != 0)) {
+        GGML_LOG_ERROR("%s: KV row count %" PRId64 " is not aligned for the Metal attention kernel\n", __func__, ne11_attn);
+        return 0;
+    }
 
     float scale;
     float max_bias;
@@ -4137,21 +4168,29 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
 
         const int is_q = !use_kv_f16 && ggml_is_quantized(op->src[1]->type) ? 1 : 0;
-
-        // shared memory layout (halfs unless noted):
-        //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
-        //   quantized KV scratch: 16*32*NSG (only when is_q)
+        const bool precise_q8 = !use_kv_f16 && op->src[1]->type == GGML_TYPE_Q8_0 &&
+                ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32;
+        const int q_shared_width = precise_q8 ? 2 : 1;
+        const int kv_shared_width = precise_q8 ? 2 : 1;
         const int64_t dv_pad = GGML_PAD(ne20, 64);
 
         auto fa_smem = [&](int32_t nsg) -> size_t {
-            const size_t smem_half = nqptg*(ne00 + 2*dv_pad + 4*ncpsg) + is_q*(16*32*nsg);
+            const size_t smem_half = nqptg*(q_shared_width*ne00 + 2*dv_pad + 4*ncpsg) + is_q*kv_shared_width*(16*32*nsg);
             return GGML_PAD(smem_half*sizeof(ggml_fp16_t), 16);
         };
 
         // simdgroups per threadgroup (a.k.a. warps)
         int32_t nsg = ne00 >= 512 ? 8 : 4;
+        while (nsg > 1 && fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
+            nsg /= 2;
+        }
 
         const size_t smem = fa_smem(nsg);
+        if (smem > props_dev->max_theadgroup_memory_size) {
+            GGML_LOG_ERROR("%s: flash attention needs %zu bytes of threadgroup memory, device limit is %zu\n",
+                           __func__, smem, props_dev->max_theadgroup_memory_size);
+            return 0;
+        }
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
@@ -4203,8 +4242,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
-
-        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4504,6 +4541,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+    GGML_ASSERT(op->src[1]->type == op->src[0]->type);
+    GGML_ASSERT(op->type == op->src[0]->type);
+
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[1]));
 
@@ -4760,6 +4801,16 @@ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static constexpr int ggml_metal_norm_thread_count(int candidate, int ne00) {
+    const int capped = candidate < ne00 ? candidate : ne00;
+    return capped < 32 ? 32 : (capped/32)*32;
+}
+
+static_assert(ggml_metal_norm_thread_count(32,   7) ==  32);
+static_assert(ggml_metal_norm_thread_count(64,  33) ==  32);
+static_assert(ggml_metal_norm_thread_count(256, 132) == 128);
+static_assert(ggml_metal_norm_thread_count(512, 260) == 256);
+
 int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -4877,7 +4928,9 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
     }
 
     nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-    nth = std::min(nth, (args.ne00_t + 31)/32*32);
+    // simd_sum() requires complete 32-lane simdgroups. Round down and let the
+    // existing strided loops cover the tail; only sub-group rows need padding.
+    nth = ggml_metal_norm_thread_count(nth, args.ne00_t);
 
     const size_t smem = pipeline.smem;
 

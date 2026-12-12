@@ -501,6 +501,7 @@ struct sdpa_partition {
 
 struct ggml_backend_sycl_context {
     int device;
+    enum ggml_status terminal_status = GGML_STATUS_SUCCESS;
     std::string name;
     optimize_feature opt_feature;
 

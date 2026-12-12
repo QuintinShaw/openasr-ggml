@@ -30,7 +30,7 @@ extern "C" {
 
 void ggml_print_backtrace(void);
 
-uint64_t ggml_graph_next_uid(void);
+GGML_API uint64_t ggml_graph_next_uid(void);
 
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -258,7 +258,7 @@ static_assert(sizeof(ggml_bitset_t) == 4, "bitset_t constants must be updated");
 #define BITSET_MASK (sizeof(ggml_bitset_t)*8 - 1)
 
 static size_t ggml_bitset_size(size_t n) {
-    return (n + BITSET_MASK) >> BITSET_SHR;
+    return (n >> BITSET_SHR) + ((n & BITSET_MASK) != 0);
 }
 
 static inline bool ggml_bitset_get(const ggml_bitset_t * bitset, size_t i) {
@@ -285,7 +285,14 @@ struct ggml_hash_set {
 };
 
 struct ggml_hash_set ggml_hash_set_new(size_t size);
+GGML_API bool        ggml_hash_set_try_new(size_t size, struct ggml_hash_set * out_hash_set);
 void                 ggml_hash_set_free(struct ggml_hash_set * hash_set);
+
+// Fallible context construction for status-returning C seams. The legacy
+// ggml_init API retains its historical fatal-on-host-OOM contract; new runtime
+// paths must use this helper and propagate allocation failure instead.
+GGML_API struct ggml_context * ggml_try_init(struct ggml_init_params params);
+GGML_API bool ggml_graph_overhead_custom_try(size_t size, bool grads, size_t * out_size);
 
 // returns the minimum size for a hash set that can hold min_sz elements
 size_t ggml_hash_size(size_t min_sz);
@@ -302,7 +309,7 @@ static size_t ggml_hash_find(const struct ggml_hash_set * hash_set, const struct
 // returns GGML_HASHSET_ALREADY_EXISTS if key already exists, index otherwise, asserts if table is full
 static size_t ggml_hash_insert(struct ggml_hash_set * hash_set, struct ggml_tensor * key);
 
-// return index, asserts if table is full
+// return index, or GGML_HASHSET_FULL if table is full
 static size_t ggml_hash_find_or_insert(struct ggml_hash_set * hash_set, struct ggml_tensor * key);
 
 // hash function for ggml_tensor
@@ -370,7 +377,7 @@ static size_t ggml_hash_find_or_insert(struct ggml_hash_set * hash_set, struct g
     } while (i != h);
 
     // visited all hash table entries -> not found
-    GGML_ABORT("fatal error");
+    return GGML_HASHSET_FULL;
 }
 
 // computation graph
@@ -396,15 +403,30 @@ struct ggml_cgraph {
 
     enum ggml_cgraph_eval_order order;
 
-    // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
-    // a value of 0 means it is not set and should be ignored
+    // Capture identity. Zero means unset. Owned graphs mint a non-zero uid at
+    // allocation. Views copy the owner's uid. Scheduler splits that detach
+    // view_src mint a new uid and become independent capture keys.
     uint64_t uid;
+
+    // Owned graphs are NULL. `ggml_graph_view` writes the root owner so capture
+    // and lifecycle observation share one identity. Scheduler splits that mint a
+    // new uid must clear this and become independent compute identities.
+    struct ggml_cgraph * view_src;
+
+    // CUDA/HIP graph capture is amortization for a reused cgraph. Fresh
+    // `ggml_new_graph` identities stay false so one-shot encoder/prefill
+    // graphs do not instantiate mixed HIP fragments. Persistent sessions
+    // opt in through `ggml_graph_set_capture_allowed`.
+    bool capture_allowed;
 };
+
+GGML_API void ggml_graph_set_capture_allowed(struct ggml_cgraph * cgraph, bool allowed);
+GGML_API bool ggml_graph_capture_allowed    (const struct ggml_cgraph * cgraph);
 
 // returns a slice of cgraph with nodes [i0, i1)
 // the slice does not have leafs or gradients
 // if you need the gradients, get them from the original graph
-struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph, int i0, int i1);
+GGML_API struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph, int i0, int i1);
 
 // ggml-alloc.c: true if the operation can reuse memory from its sources
 GGML_API bool ggml_op_can_inplace(enum ggml_op op);

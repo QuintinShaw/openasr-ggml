@@ -668,6 +668,7 @@ struct vk_op_im2col_push_constants {
     int32_t p0; int32_t p1;
     int32_t d0; int32_t d1;
     uint32_t batch_IC;
+    uint32_t misalign_offsets;
 };
 
 struct vk_op_im2col_3d_push_constants {
@@ -838,6 +839,33 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_lstm_seq_gate_push_constants {
+    uint32_t input_size;
+    uint32_t sequence_length;
+    uint32_t batch_size;
+    uint32_t hidden_size;
+    uint32_t bias_elements;
+    uint32_t reverse;
+    uint32_t logical_step;
+    uint32_t input_offset;
+    uint32_t input_weights_offset;
+    uint32_t recurrent_weights_offset;
+    uint32_t bias_offset;
+    uint32_t output_offset;
+    uint32_t workspace_offset;
+};
+
+struct vk_op_lstm_seq_update_push_constants {
+    uint32_t sequence_length;
+    uint32_t batch_size;
+    uint32_t hidden_size;
+    uint32_t gate_order;
+    uint32_t reverse;
+    uint32_t logical_step;
+    uint32_t output_offset;
+    uint32_t workspace_offset;
+};
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;
@@ -930,6 +958,9 @@ struct vk_op_conv2d_dw_push_constants {
     int32_t pad_y;
     int32_t dilation_x;
     int32_t dilation_y;
+    uint32_t a_offset;
+    uint32_t b_offset;
+    uint32_t d_offset;
 };
 
 struct vk_op_upscale_push_constants {
@@ -1019,6 +1050,19 @@ template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context
     GGML_UNUSED(src3);
     GGML_UNUSED(dst);
     static_assert(!std::is_const<T>::value, "unexpected type");
+    const auto log_unsupported_misalignment = [&](const char * role, const ggml_tensor * tensor) {
+        if (tensor != nullptr && get_misalign_bytes(ctx, tensor) != 0) {
+            GGML_LOG_ERROR(
+                "ggml_vulkan: unsupported misaligned tensor for op %s (%s, tensor %s, offset %u bytes)\n",
+                dst != nullptr ? ggml_op_name(dst->op) : "unknown", role, tensor->name,
+                get_misalign_bytes(ctx, tensor));
+        }
+    };
+    log_unsupported_misalignment("src0", src0);
+    log_unsupported_misalignment("src1", src1);
+    log_unsupported_misalignment("src2", src2);
+    log_unsupported_misalignment("src3", src3);
+    log_unsupported_misalignment("dst", dst);
     GGML_ASSERT(!src0 || get_misalign_bytes(ctx, src0) == 0);
     GGML_ASSERT(!src1 || get_misalign_bytes(ctx, src1) == 0);
     GGML_ASSERT(!src2 || get_misalign_bytes(ctx, src2) == 0);
@@ -1183,7 +1227,42 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_UNUSED(src3);
 }
 
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_im2col_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    const uint32_t a_misalign = get_misalign_bytes(ctx, src1);
+    const uint32_t d_misalign = get_misalign_bytes(ctx, dst);
+    GGML_ASSERT(a_misalign % ggml_type_size(src1->type) == 0);
+    GGML_ASSERT(d_misalign % ggml_type_size(dst->type) == 0);
+    const uint32_t a_offset = a_misalign / ggml_type_size(src1->type);
+    const uint32_t d_offset = d_misalign / ggml_type_size(dst->type);
+
+    GGML_ASSERT(a_offset <= UINT16_MAX && d_offset <= UINT16_MAX);
+    p.misalign_offsets = (a_offset << 16) | d_offset;
+
+    // src0 describes kernel geometry but the shader never reads its storage.
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_conv2d_dw_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    const uint32_t a_misalign = get_misalign_bytes(ctx, src0);
+    const uint32_t b_misalign = get_misalign_bytes(ctx, src1);
+    const uint32_t d_misalign = get_misalign_bytes(ctx, dst);
+    GGML_ASSERT(a_misalign % ggml_type_size(src0->type) == 0);
+    GGML_ASSERT(b_misalign % ggml_type_size(src1->type) == 0);
+    GGML_ASSERT(d_misalign % ggml_type_size(dst->type) == 0);
+    p.a_offset = a_misalign / ggml_type_size(src0->type);
+    p.b_offset = b_misalign / ggml_type_size(src1->type);
+    p.d_offset = d_misalign / ggml_type_size(dst->type);
+
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
 template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_conv2d_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    GGML_ASSERT(get_misalign_bytes(ctx, src0) % ggml_type_size(src0->type) == 0);
+    GGML_ASSERT(get_misalign_bytes(ctx, src1) % ggml_type_size(src1->type) == 0);
+    GGML_ASSERT(get_misalign_bytes(ctx, dst) % ggml_type_size(dst->type) == 0);
     p.knl_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.src_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
     p.dst_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
@@ -1216,6 +1295,8 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     const uint32_t a_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     const uint32_t b_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
     const uint32_t d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+
+    GGML_ASSERT(dst->op != GGML_OP_GET_ROWS || (a_offset == 0 && b_offset == 0 && d_offset == 0));
 
     GGML_ASSERT(a_offset <= 0xFFFF);
     GGML_ASSERT(b_offset <= 0xFF);

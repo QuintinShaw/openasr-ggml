@@ -54,24 +54,312 @@ extern "C" {
         GGML_BACKEND_BUFFER_USAGE_COMPUTE = 2,
     };
 
+    // Optional, versioned physical-memory accounting extension. Backends expose
+    // the entry point through ggml_backend_reg_get_proc_address() under
+    // GGML_BACKEND_MEMORY_API_V1_PROC. Byte counts are fixed-width so quotes
+    // can be persisted in audit records across C/Rust ABI boundaries.
+    #define GGML_BACKEND_MEMORY_API_V1_PROC "ggml_backend_memory_get_api_v1"
+    #define GGML_BACKEND_MEMORY_ABI_V1 1u
+
+    enum ggml_backend_memory_domain_kind_v1 {
+        GGML_BACKEND_MEMORY_DOMAIN_DEVICE_LOCAL = 1,
+        GGML_BACKEND_MEMORY_DOMAIN_HOST_PAGEABLE = 2,
+        GGML_BACKEND_MEMORY_DOMAIN_HOST_PINNED = 3,
+        GGML_BACKEND_MEMORY_DOMAIN_UNIFIED = 4,
+        GGML_BACKEND_MEMORY_DOMAIN_FILE_BACKED = 5,
+    };
+
+    enum ggml_backend_memory_request_kind_v1 {
+        GGML_BACKEND_MEMORY_REQUEST_BUFFER = 1,
+        GGML_BACKEND_MEMORY_REQUEST_HOST_IMPORT = 2,
+        GGML_BACKEND_MEMORY_REQUEST_GRAPH_PRIVATE = 3,
+        GGML_BACKEND_MEMORY_REQUEST_TRANSFER = 4,
+    };
+
+    enum ggml_backend_memory_claim_flags_v1 {
+        GGML_BACKEND_MEMORY_CLAIM_EXACT = 1u << 0,
+        GGML_BACKEND_MEMORY_CLAIM_CONSERVATIVE_UPPER = 1u << 1,
+        GGML_BACKEND_MEMORY_CLAIM_DRIVER_ESTIMATE = 1u << 2,
+        GGML_BACKEND_MEMORY_CLAIM_REUSABLE_WORKSPACE = 1u << 3,
+        GGML_BACKEND_MEMORY_CLAIM_TRANSIENT = 1u << 4,
+        GGML_BACKEND_MEMORY_CLAIM_FILE_BACKED = 1u << 5,
+        // Physical commitment is reconciled from post-allocation stats. The
+        // numeric claim is an admission estimate, never an exact/upper claim.
+        GGML_BACKEND_MEMORY_CLAIM_PROVISIONAL = 1u << 6,
+    };
+
+    enum ggml_backend_memory_quote_flags_v1 {
+        GGML_BACKEND_MEMORY_QUOTE_PROVISIONAL = 1u << 0,
+        GGML_BACKEND_MEMORY_QUOTE_HAS_RESIDUAL_UNCERTAINTY = 1u << 1,
+        // Engine-visible graph-private payload is fully priced, but opaque
+        // command-buffer/driver costs are intentionally outside the claim.
+        // Admission must cover those costs with the physical domain's policy
+        // headroom; this flag does not make the quote provisional.
+        GGML_BACKEND_MEMORY_QUOTE_OPAQUE_DRIVER_COSTS_REQUIRE_DOMAIN_HEADROOM = 1u << 2,
+    };
+
+    enum ggml_backend_memory_residual_flags_v1 {
+        GGML_BACKEND_MEMORY_RESIDUAL_BACKEND_PRIVATE = 1u << 0,
+        GGML_BACKEND_MEMORY_RESIDUAL_DRIVER_ACCOUNTING = 1u << 1,
+    };
+
+    enum ggml_backend_memory_health_v1 {
+        GGML_BACKEND_MEMORY_HEALTHY = 0,
+        GGML_BACKEND_MEMORY_DEGRADED = 1,
+        GGML_BACKEND_MEMORY_QUARANTINED = 2,
+        GGML_BACKEND_MEMORY_DEVICE_LOST = 3,
+    };
+
+    enum ggml_backend_memory_stats_flags_v1 {
+        GGML_BACKEND_MEMORY_STATS_BUDGET_UNAVAILABLE = 1u << 0,
+    };
+
+    struct ggml_backend_memory_domain_id_v1 {
+        // Provider-neutral physical identity token. GPU PCI providers use the
+        // canonical BDF encoding below; all zero means unknown and must remain
+        // provider/logical-device scoped in the caller.
+        uint8_t physical_device_uuid[16];
+        uint32_t heap_index;
+        uint32_t kind;
+    };
+
+    struct ggml_backend_memory_domain_v1 {
+        uint32_t struct_size;
+        uint32_t flags;
+        struct ggml_backend_memory_domain_id_v1 id;
+        char name[48];
+    };
+
+    struct ggml_backend_memory_request_v1 {
+        uint32_t struct_size;
+        uint32_t kind;
+        uint32_t flags;
+        uint32_t usage;
+        uint64_t request_id;
+        ggml_backend_t backend;
+        ggml_backend_t peer_backend;
+        ggml_backend_buffer_type_t buft;
+        const struct ggml_cgraph * graph;
+        const void * host_ptr;
+        uint64_t requested_bytes;
+        // Logical payload already owned by this reusable allocation. This is
+        // zero for a new owner and non-zero for an arena replacement/reuse.
+        uint64_t currently_allocated_bytes;
+        uint64_t max_tensor_bytes;
+    };
+
+    struct ggml_backend_memory_claim_v1 {
+        uint32_t struct_size;
+        uint32_t flags;
+        uint64_t request_id; // zero denotes a batch-wide shared cost
+        struct ggml_backend_memory_domain_id_v1 domain;
+        uint64_t payload_requested_bytes;
+        uint64_t committed_before_bytes;
+        uint64_t committed_after_upper_bytes;
+        uint64_t commit_peak_extra_upper_bytes;
+        uint64_t resident_after_upper_bytes;
+        uint64_t retained_after_use_upper_bytes;
+        uint64_t releasable_after_use_upper_bytes;
+    };
+
+    struct ggml_backend_memory_quote_v1 {
+        uint32_t struct_size;
+        uint32_t flags;
+        uint32_t residual_flags;
+        uint32_t residual_request_count;
+        uint64_t provisional_requested_upper_bytes;
+        uint64_t stats_generation;
+        uint64_t quote_token;
+        uint64_t request_fingerprint;
+    };
+
+    // Produces the canonical ABI-v1 transaction fingerprint. The hash binds
+    // the ABI version, request count and order, and every semantic request
+    // field. Providers must use this helper for both quote and reserve checks.
+    GGML_API uint64_t ggml_backend_memory_request_fingerprint_v1(
+        const struct ggml_backend_memory_request_v1 * requests,
+        uint32_t request_count);
+
+    // Encodes canonical PCI BDF text ("dddd:bb:dd.f") into the 16-byte
+    // physical identity token shared by CUDA/HIP and Vulkan:
+    //   [0..4)  = {'P', 'C', 'I', 1}
+    //   [4..6)  = PCI domain, big endian
+    //   [6]     = bus
+    //   [7]     = device
+    //   [8]     = function
+    //   [9..16) = zero
+    // The output is zeroed and false is returned when the BDF is unavailable
+    // or non-canonical. Provider ordinals must never enter this token.
+    GGML_API bool ggml_backend_memory_encode_pci_bdf_v1(
+        const char * pci_bus_id,
+        uint8_t physical_device_uuid[16]);
+
+    struct ggml_backend_memory_stats_v1 {
+        uint32_t struct_size;
+        uint32_t flags;
+        struct ggml_backend_memory_domain_id_v1 domain;
+        // Provider epoch for state that can invalidate a quote's physical
+        // layout/cost derivation. This is deliberately NOT a hash of live
+        // free/used bytes: capacity is carried by the fresh budget fields,
+        // and unrelated allocations must not make a request-shape quote stale.
+        uint64_t generation;
+        uint64_t timestamp_monotonic_ns;
+        uint64_t total_bytes;
+        uint64_t budget_bytes;
+        uint64_t device_used_bytes;
+        uint64_t device_free_bytes;
+        uint64_t backend_owned_live_bytes;
+        uint64_t backend_owned_cached_bytes;
+        uint64_t backend_owned_workspace_bytes;
+        uint64_t backend_owned_high_water_bytes;
+        uint64_t allocation_count;
+        uint64_t allocation_failure_count;
+        uint32_t health;
+        int32_t last_ggml_status;
+        int64_t last_native_error;
+        uint64_t quarantine_generation;
+    };
+
+    struct ggml_backend_memory_quarantine_v1 {
+        uint32_t struct_size;
+        uint32_t flags;
+        uint32_t reason;
+        int32_t ggml_status;
+        int64_t native_error;
+        char message[96];
+    };
+
+    struct ggml_backend_memory_api_v1 {
+        uint32_t struct_size;
+        uint32_t abi_version;
+        uint64_t capabilities;
+        enum ggml_status (*get_domains)(ggml_backend_dev_t dev, struct ggml_backend_memory_domain_v1 * domains, uint32_t * inout_count);
+        enum ggml_status (*quote)(const struct ggml_backend_memory_request_v1 * requests, uint32_t request_count, struct ggml_backend_memory_quote_v1 * quote, struct ggml_backend_memory_claim_v1 * claims, uint32_t * inout_claim_count);
+        // Failure-atomic transactional hook. A non-success return must leave
+        // native allocation state unchanged and must not retain replacement
+        // buffers, caches, workspaces, or command resources. A size query
+        // (actual == NULL) is side-effect free. Providers that cannot prove
+        // this contract in ABI v1 must keep this hook validation-only/no-op;
+        // the caller then holds its provisional domain gate through first use.
+        enum ggml_status (*reserve_private)(const struct ggml_backend_memory_request_v1 * requests, uint32_t request_count, const struct ggml_backend_memory_quote_v1 * quote, struct ggml_backend_memory_claim_v1 * actual, uint32_t * inout_actual_count);
+        enum ggml_status (*get_stats)(ggml_backend_dev_t dev, ggml_backend_t backend, struct ggml_backend_memory_stats_v1 * stats, uint32_t * inout_count);
+        enum ggml_status (*trim)(ggml_backend_t backend, uint64_t flags);
+        enum ggml_status (*quarantine)(ggml_backend_t backend, const struct ggml_backend_memory_quarantine_v1 * request);
+    };
+
+    typedef const struct ggml_backend_memory_api_v1 * (*ggml_backend_memory_get_api_v1_t)(void);
+
+    // Exception-safe host trampolines for the optional provider table. Native
+    // callers must use these functions instead of invoking plugin-owned C++
+    // callbacks directly across an FFI seam.
+    GGML_API const struct ggml_backend_memory_api_v1 * ggml_backend_memory_api_for_backend_v1(ggml_backend_t backend);
+    GGML_API enum ggml_status ggml_backend_memory_api_get_domains_v1(
+        const struct ggml_backend_memory_api_v1 * api, ggml_backend_dev_t dev,
+        struct ggml_backend_memory_domain_v1 * domains, uint32_t * inout_count);
+    GGML_API enum ggml_status ggml_backend_memory_api_quote_v1(
+        const struct ggml_backend_memory_api_v1 * api,
+        const struct ggml_backend_memory_request_v1 * requests, uint32_t request_count,
+        struct ggml_backend_memory_quote_v1 * quote,
+        struct ggml_backend_memory_claim_v1 * claims, uint32_t * inout_claim_count);
+    GGML_API enum ggml_status ggml_backend_memory_api_reserve_private_v1(
+        const struct ggml_backend_memory_api_v1 * api,
+        const struct ggml_backend_memory_request_v1 * requests, uint32_t request_count,
+        const struct ggml_backend_memory_quote_v1 * quote,
+        struct ggml_backend_memory_claim_v1 * actual, uint32_t * inout_actual_count);
+    GGML_API enum ggml_status ggml_backend_memory_api_get_stats_v1(
+        const struct ggml_backend_memory_api_v1 * api, ggml_backend_dev_t dev,
+        ggml_backend_t backend, struct ggml_backend_memory_stats_v1 * stats,
+        uint32_t * inout_count);
+    GGML_API enum ggml_status ggml_backend_memory_api_trim_v1(
+        const struct ggml_backend_memory_api_v1 * api, ggml_backend_t backend, uint64_t flags);
+    GGML_API enum ggml_status ggml_backend_memory_api_quarantine_v1(
+        const struct ggml_backend_memory_api_v1 * api, ggml_backend_t backend,
+        const struct ggml_backend_memory_quarantine_v1 * request);
+
+    // Optional, versioned observation of backend-native captured graph
+    // executables. This is diagnostic evidence only: it cannot enable graph
+    // capture or alter backend policy. A caller observes one concrete backend
+    // and cgraph before and after compute; the graph key is
+    // ggml_graph_capture_uid, independent of n_nodes or first-node pointers.
+    // Providers must return whether that exact key is already tracked, plus the
+    // actual executable generation minted where instantiate/update succeeds.
+    // Callers can therefore distinguish a pre-existing executable from a change
+    // caused by the measured compute instead of inferring either fact from
+    // planner policy.
+    #define GGML_BACKEND_GRAPH_LIFECYCLE_API_V1_PROC "ggml_backend_graph_lifecycle_get_api_v1"
+    #define GGML_BACKEND_GRAPH_LIFECYCLE_ABI_V1 1u
+
+    enum ggml_backend_graph_lifecycle_flags_v1 {
+        GGML_BACKEND_GRAPH_LIFECYCLE_CAPTURE_SUPPORTED_V1  = 1u << 0,
+        GGML_BACKEND_GRAPH_LIFECYCLE_CAPTURE_ENABLED_V1    = 1u << 1,
+        GGML_BACKEND_GRAPH_LIFECYCLE_EXECUTABLE_PRESENT_V1 = 1u << 2,
+        GGML_BACKEND_GRAPH_LIFECYCLE_GRAPH_TRACKED_V1      = 1u << 3,
+    };
+
+    enum ggml_backend_graph_executable_change_v1 {
+        GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_NONE_V1        = 0,
+        GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_INSTANTIATED_V1 = 1,
+        GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_UPDATED_V1      = 2,
+        GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_REPLACED_V1     = 3,
+    };
+
+    struct ggml_backend_graph_lifecycle_observation_v1 {
+        uint32_t struct_size;
+        uint32_t abi_version;
+        uint32_t flags;
+        uint32_t last_executable_change;
+        // Monotonic within one backend context, including cache eviction and
+        // recreation. Zero means no captured executable has been created for
+        // this graph in the current context.
+        uint64_t executable_generation;
+    };
+
+    struct ggml_backend_graph_lifecycle_api_v1 {
+        uint32_t struct_size;
+        uint32_t abi_version;
+        uint64_t capabilities;
+        enum ggml_status (*observe)(
+            ggml_backend_t backend,
+            const struct ggml_cgraph * graph,
+            struct ggml_backend_graph_lifecycle_observation_v1 * observation);
+    };
+
+    typedef const struct ggml_backend_graph_lifecycle_api_v1 *
+        (*ggml_backend_graph_lifecycle_get_api_v1_t)(void);
+
+    // Shared no-throw trampolines for lifecycle evidence. Foreign-language
+    // callers must not resolve or invoke provider registry procedures directly.
+    // The returned table and its callbacks are registry-owned and remain stable
+    // while the backend is live; callers must not retain them past backend free
+    // or registry unload.
+    GGML_API const struct ggml_backend_graph_lifecycle_api_v1 *
+        ggml_backend_graph_lifecycle_api_for_backend_v1(ggml_backend_t backend);
+    GGML_API enum ggml_status ggml_backend_graph_lifecycle_api_observe_v1(
+        const struct ggml_backend_graph_lifecycle_api_v1 * api,
+        ggml_backend_t backend,
+        const struct ggml_cgraph * graph,
+        struct ggml_backend_graph_lifecycle_observation_v1 * observation);
+
     GGML_API const char *                   ggml_backend_buffer_name          (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_free          (ggml_backend_buffer_t buffer);
+    GGML_API enum ggml_status               ggml_backend_buffer_free_status   (ggml_backend_buffer_t buffer);
     GGML_API void *                         ggml_backend_buffer_get_base      (ggml_backend_buffer_t buffer);
     GGML_API size_t                         ggml_backend_buffer_get_size      (ggml_backend_buffer_t buffer);
     GGML_API enum ggml_status               ggml_backend_buffer_init_tensor   (ggml_backend_buffer_t buffer, struct ggml_tensor * tensor);
     GGML_API size_t                         ggml_backend_buffer_get_alignment (ggml_backend_buffer_t buffer);
     GGML_API size_t                         ggml_backend_buffer_get_max_size  (ggml_backend_buffer_t buffer);
     GGML_API size_t                         ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
-    GGML_API void                           ggml_backend_buffer_clear         (ggml_backend_buffer_t buffer, uint8_t value);
+    GGML_API enum ggml_status               ggml_backend_buffer_clear         (ggml_backend_buffer_t buffer, uint8_t value);
     GGML_API bool                           ggml_backend_buffer_is_host       (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_set_usage     (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_reset         (ggml_backend_buffer_t buffer);
+    GGML_API enum ggml_status               ggml_backend_buffer_reset_status  (ggml_backend_buffer_t buffer);
 
     // tensor copy between different backends
-    GGML_API void ggml_backend_tensor_copy  (const struct ggml_tensor * src, struct ggml_tensor * dst);
-    GGML_API void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+    GGML_API enum ggml_status ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API enum ggml_status ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
 
     //
     // Backend (stream)
@@ -80,27 +368,31 @@ extern "C" {
     GGML_API ggml_guid_t  ggml_backend_guid(ggml_backend_t backend);
     GGML_API const char * ggml_backend_name(ggml_backend_t backend);
     GGML_API void         ggml_backend_free(ggml_backend_t backend);
+    GGML_API enum ggml_status ggml_backend_free_status(ggml_backend_t backend);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_get_default_buffer_type(ggml_backend_t backend);
     GGML_API ggml_backend_buffer_t      ggml_backend_alloc_buffer(ggml_backend_t backend, size_t size);
     GGML_API size_t                     ggml_backend_get_alignment(ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_get_max_size(ggml_backend_t backend);
 
-    GGML_API void ggml_backend_tensor_set_async   (ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
-    GGML_API void ggml_backend_tensor_get_async   (ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
-    GGML_API void ggml_backend_tensor_set_2d_async(ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
-    GGML_API void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    GGML_API enum ggml_status ggml_backend_tensor_set_async   (ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+    GGML_API enum ggml_status ggml_backend_tensor_get_async   (ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+    GGML_API enum ggml_status ggml_backend_tensor_set_2d_async(ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    GGML_API enum ggml_status ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
 
-    // "offset" refers to the offset in tensor->data for setting/getting data
-    GGML_API void ggml_backend_tensor_set   (      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
-    GGML_API void ggml_backend_tensor_get   (const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
-    GGML_API void ggml_backend_tensor_set_2d(      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
-    GGML_API void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
-    GGML_API void ggml_backend_tensor_set_n (      struct ggml_tensor * const * tensors, const void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
-    GGML_API void ggml_backend_tensor_get_n (const struct ggml_tensor * const * tensors,       void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
-    GGML_API void ggml_backend_tensor_memset(      struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+    // "offset" refers to the offset in tensor->data for setting/getting data.
+    // A non-success result guarantees no fallback operation touched the destination.
+    GGML_API enum ggml_status ggml_backend_tensor_set   (      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+    GGML_API enum ggml_status ggml_backend_tensor_get   (const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+    GGML_API enum ggml_status ggml_backend_tensor_set_2d(      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    GGML_API enum ggml_status ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    GGML_API enum ggml_status ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size);
+    GGML_API enum ggml_status ggml_backend_tensor_set_n (      struct ggml_tensor * const * tensors, const void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
+    GGML_API enum ggml_status ggml_backend_tensor_get_n (const struct ggml_tensor * const * tensors,       void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
 
-    GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
+    // Completion is terminal: a successful return guarantees this backend has no
+    // work from the completed operation still pending.
+    GGML_API enum ggml_status ggml_backend_synchronize(ggml_backend_t backend);
 
     GGML_API ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph);
     GGML_API void                      ggml_backend_graph_plan_free  (ggml_backend_t backend, ggml_backend_graph_plan_t plan);
@@ -108,6 +400,50 @@ extern "C" {
     GGML_API enum ggml_status ggml_backend_graph_plan_compute (ggml_backend_t backend, ggml_backend_graph_plan_t plan);
     GGML_API enum ggml_status ggml_backend_graph_compute      (ggml_backend_t backend, struct ggml_cgraph * cgraph);
     GGML_API enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
+    // Cooperative graph cancellation reports two orthogonal properties for
+    // the execution path actually used by this compute. The mechanism says
+    // where polling is implemented; the observation granularity says the
+    // coarsest boundary at which a newly raised request can be observed.
+    enum ggml_backend_graph_cancel_mechanism {
+        GGML_BACKEND_GRAPH_CANCEL_DISABLED  = 0,
+        GGML_BACKEND_GRAPH_CANCEL_NATIVE    = 1,
+        GGML_BACKEND_GRAPH_CANCEL_SEGMENTED = 2,
+    };
+
+    enum ggml_backend_graph_cancel_observation_granularity {
+        GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_NONE                  = 0,
+        GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_SUBMISSION_CHECKPOINT = 1,
+        GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_GRAPH_COMPLETION      = 2,
+    };
+
+    struct ggml_backend_graph_cancel_capability {
+        enum ggml_backend_graph_cancel_mechanism mechanism;
+        enum ggml_backend_graph_cancel_observation_granularity observation_granularity;
+    };
+
+    // Non-native backends synchronize after at most this many graph nodes while
+    // cancellation is armed. 32 is half Metal's historical 64-node main
+    // submission: smaller segments would lower worst-case cancellation latency
+    // but add more submission/synchronization overhead, while larger segments
+    // improve throughput at the cost of slower cancellation observation. The
+    // callback-free async path is unchanged.
+#define GGML_BACKEND_GRAPH_CANCEL_SEGMENT_NODES 32
+
+    // Synchronous, compute-scoped cancellation. `abort_callback_data` must stay
+    // alive only for this call; no job pointer is retained by the shared layer.
+    // `cancel_capability` reports the execution path actually used. A request
+    // observed before graph submission reports DISABLED/NONE because no backend
+    // cancellation mechanism ran. GRAPH_COMPLETION means an already launched
+    // monolithic graph cannot be interrupted; cancellation is observed after
+    // that graph completes and prevents later upper-layer work from being
+    // submitted. ABORTED means the request was observed, accepted work has been
+    // completed or drained, and the backend is safe to reuse. Concrete device,
+    // execution, or poisoned-backend failures take precedence over ABORTED.
+    GGML_API enum ggml_status ggml_backend_graph_compute_with_abort(
+            ggml_backend_t backend, struct ggml_cgraph * cgraph,
+            ggml_abort_callback abort_callback, void * abort_callback_data,
+            struct ggml_backend_graph_cancel_capability * cancel_capability);
 
     // NOTE: will be removed, use device version instead
     GGML_API bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op);
@@ -118,7 +454,7 @@ extern "C" {
     // the copy is performed after all the currently queued operations in backend_src
     // backend_dst will wait for the copy to complete before performing other operations
     // automatic fallback to sync copy if async is not supported
-    GGML_API void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API enum ggml_status ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 
     GGML_API ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend);
 
@@ -128,15 +464,18 @@ extern "C" {
 
     GGML_API ggml_backend_event_t ggml_backend_event_new(ggml_backend_dev_t device);
     GGML_API void                 ggml_backend_event_free(ggml_backend_event_t event);
-    GGML_API void                 ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backend);
-    GGML_API void                 ggml_backend_event_synchronize(ggml_backend_event_t event);
-    GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
+    GGML_API enum ggml_status     ggml_backend_event_free_status(ggml_backend_event_t event);
+    GGML_API enum ggml_status     ggml_backend_event_record_status(ggml_backend_event_t event, ggml_backend_t backend);
+    GGML_API enum ggml_status     ggml_backend_event_synchronize(ggml_backend_event_t event);
+    GGML_API enum ggml_status     ggml_backend_event_wait_status(ggml_backend_t backend, ggml_backend_event_t event);
 
     //
     // Backend device
     //
 
     enum ggml_backend_dev_type {
+        // Provider callback failed before a trustworthy class was available.
+        GGML_BACKEND_DEVICE_TYPE_UNKNOWN = -1,
         // CPU device using system memory
         GGML_BACKEND_DEVICE_TYPE_CPU,
         // GPU device using dedicated memory
@@ -209,6 +548,14 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_reg_dev_get(ggml_backend_reg_t reg, size_t index);
     GGML_API void *             ggml_backend_reg_get_proc_address(ggml_backend_reg_t reg, const char * name);
 
+    // Shared no-throw adapters for optional registry procedures. Callers must
+    // use these instead of invoking a get_proc_address result across a C ABI.
+    // An unavailable optional procedure preserves the historical no-op/unknown
+    // semantics; a provider exception is converted to a typed status or zero.
+    GGML_API enum ggml_status ggml_backend_set_n_threads_if_supported(
+            ggml_backend_t backend, int n_threads);
+    GGML_API uint32_t ggml_backend_dev_pci_vendor_id(ggml_backend_dev_t device);
+
     // Common functions that may be obtained using ggml_backend_reg_get_proc_address
 
     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
@@ -236,14 +583,27 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
     typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
-    // Set the abort callback for the backend
-    typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+    // Set the compute-scoped abort callback for a native-cancellation backend.
+    // The shared layer installs it before graph submission, keeps it alive
+    // through the terminal synchronization, and clears it before returning.
+    // Implementations must poll at safe submission/completion boundaries,
+    // report GGML_STATUS_ABORTED after an observed request (without hiding a
+    // device/execute failure), and retain neither pointer after the clear call.
+    typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data, struct ggml_backend_graph_cancel_capability * cancel_capability);
+    typedef enum ggml_status             (*ggml_backend_set_abort_callback_status_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data, struct ggml_backend_graph_cancel_capability * cancel_capability);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {
         const char * name;
         const char * value;
     };
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
+
+    // Optional, stable hardware-vendor fact for one device. Backends that can
+    // prove a PCI vendor id expose this through get_proc_address using the name
+    // below; absence/zero means unknown and callers must not infer it from a
+    // human-readable device name.
+    #define GGML_BACKEND_DEVICE_PCI_VENDOR_ID_PROC "ggml_backend_device_pci_vendor_id"
+    typedef uint32_t (*ggml_backend_device_pci_vendor_id_t)(ggml_backend_dev_t device);
 
     //
     // Backend registry
@@ -274,6 +634,91 @@ extern "C" {
 
     // Load a backend from a dynamic library and register it
     GGML_API ggml_backend_reg_t ggml_backend_load(const char * path);
+    // Load an exact backend path encoded as UTF-8. This is distinct from the
+    // legacy native-narrow path on Windows so user-profile directories outside
+    // the active ANSI code page remain loadable without lossy conversion.
+    GGML_API ggml_backend_reg_t ggml_backend_load_utf8(const char * path_utf8);
+    // Load one exact UTF-8 path only when its OpenASR ABI-v1 export matches.
+    // The comparison happens before ggml_backend_score/ggml_backend_init, so an
+    // incompatible plugin cannot register devices or start backend threads.
+    GGML_API ggml_backend_reg_t ggml_backend_load_verified_utf8(
+            const char * path_utf8,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1);
+    // As above, additionally requiring the module's side-effect-free hardware
+    // probe to attest an exact device target and a driver at or above the
+    // signed catalog floor before ggml_backend_score/ggml_backend_init runs.
+    GGML_API ggml_backend_reg_t ggml_backend_load_verified_v2_utf8(
+            const char * path_utf8,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1,
+            const char * expected_device_target,
+            const char * minimum_driver_version);
+    // Version 3 additionally accepts exact, already verified dependency
+    // directories. On Windows these directories participate only in this
+    // LoadLibraryEx transaction; PATH and the current directory are never
+    // searched.
+    GGML_API ggml_backend_reg_t ggml_backend_load_verified_v3_utf8(
+            const char * path_utf8,
+            const char * const * dependency_dirs_utf8,
+            size_t dependency_dir_count,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1,
+            const char * expected_device_target,
+            const char * minimum_driver_version);
+    // Validate the same contract and return the normalized live driver
+    // version without registering the backend. `driver_out` is always NUL
+    // terminated when its capacity is non-zero.
+    GGML_API bool ggml_backend_probe_verified_v2_utf8(
+            const char * path_utf8,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1,
+            const char * expected_device_target,
+            const char * minimum_driver_version,
+            char * driver_out,
+            size_t driver_out_capacity);
+    GGML_API bool ggml_backend_probe_verified_v3_utf8(
+            const char * path_utf8,
+            const char * const * dependency_dirs_utf8,
+            size_t dependency_dir_count,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1,
+            const char * expected_device_target,
+            const char * minimum_driver_version,
+            char * driver_out,
+            size_t driver_out_capacity);
+    // Discover one provider-defined live device target without registering the
+    // backend. The module is first restricted by the same exact path,
+    // dependency-directory, OpenASR ABI, and provider checks as verified-v3.
+    // `device_index` is the provider registry ordinal, so a later load can bind
+    // execution to the same device. This deliberately does not accept a caller-
+    // supplied target; the target and driver are observations from the module.
+    GGML_API bool ggml_backend_probe_identity_verified_v1_utf8(
+            const char * path_utf8,
+            const char * const * dependency_dirs_utf8,
+            size_t dependency_dir_count,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1,
+            size_t device_index,
+            char * target_out,
+            size_t target_out_capacity,
+            char * driver_out,
+            size_t driver_out_capacity);
+    // Load only the CPU and Vulkan modules from one host-owned absolute
+    // directory. Unlike load_all, this never consults the executable's current
+    // directory, GGML_BACKEND_PATH, or any downloaded plugin store.
+    GGML_API void               ggml_backend_load_bundled_from_path(const char * dir_path_utf8);
+    GGML_API void               ggml_backend_load_bundled_verified_from_path(
+            const char * dir_path_utf8,
+            const char * expected_openasr_abi_v1);
+    // Select the highest-scoring backend only from this already verified,
+    // host-owned exact path list. No directory enumeration or environment
+    // search participates.
+    GGML_API ggml_backend_reg_t ggml_backend_load_best_verified_utf8(
+            const char * const * paths_utf8,
+            size_t path_count,
+            const char * expected_openasr_abi_v1,
+            const char * expected_provider_v1);
     // Unload a backend if loaded dynamically and unregister it
     GGML_API void               ggml_backend_unload(ggml_backend_reg_t reg);
     // Load all known backends from dynamic libraries
@@ -326,6 +771,7 @@ extern "C" {
     */
 
     typedef struct ggml_backend_sched * ggml_backend_sched_t;
+    typedef struct ggml_backend_sched_memory_plan * ggml_backend_sched_memory_plan_t;
 
     // Evaluation callback for each node in the graph (set with ggml_backend_sched_set_eval_callback)
     // when ask == true, the scheduler wants to know if the user wants to observe this node
@@ -356,10 +802,40 @@ extern "C" {
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+    GGML_API enum ggml_status     ggml_backend_sched_free_status(ggml_backend_sched_t sched);
 
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
+
+    // Freeze the exact scheduler split/gallocr measurement used for admission.
+    // A plan owns the scheduler until commit/free; the graph and its tensors
+    // must remain alive and immutable for that lifetime.
+    GGML_API enum ggml_status ggml_backend_sched_memory_plan_create_v1(
+            ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+            ggml_backend_sched_memory_plan_t * out_plan);
+    GGML_API uint32_t ggml_backend_sched_memory_plan_get_item_count_v1(
+            ggml_backend_sched_memory_plan_t plan);
+    GGML_API bool ggml_backend_sched_memory_plan_get_item_v1(
+            ggml_backend_sched_memory_plan_t plan, uint32_t index,
+            struct ggml_backend_memory_request_v1 * out_item);
+    GGML_API enum ggml_status ggml_backend_sched_memory_plan_commit_v1(
+            ggml_backend_sched_memory_plan_t plan);
+    // Reports whether the commit may have changed scheduler-owned native
+    // allocation state. On failure, callers may safely refund admission only
+    // when the bit remains clear. Unknown future bits are conservative.
+    enum ggml_backend_sched_memory_plan_commit_flag {
+        GGML_BACKEND_SCHED_MEMORY_PLAN_COMMIT_MAY_HAVE_MUTATED = 1u << 0,
+        // A failed commit rebuilt the scheduler allocator and every native
+        // buffer release callback completed successfully. Callers may refund
+        // the failed candidate only when live device-health evidence is also
+        // available and non-terminal.
+        GGML_BACKEND_SCHED_MEMORY_PLAN_COMMIT_RELEASE_PROVEN = 1u << 1,
+    };
+    GGML_API enum ggml_status ggml_backend_sched_memory_plan_commit_v2(
+            ggml_backend_sched_memory_plan_t plan, uint32_t * out_flags);
+    GGML_API void ggml_backend_sched_memory_plan_free_v1(
+            ggml_backend_sched_memory_plan_t plan);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
@@ -376,16 +852,26 @@ extern "C" {
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    GGML_API enum ggml_status     ggml_backend_sched_split_graph_v2(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
-    GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
+    GGML_API enum ggml_status     ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
+    // Synchronous cancellation also polls around scheduler-controlled input
+    // waits/copies. One backend call already in progress remains indivisible;
+    // every backend is synchronized before an observed abort returns.
+    GGML_API enum ggml_status ggml_backend_sched_graph_compute_with_abort(
+            ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+            ggml_abort_callback abort_callback, void * abort_callback_data,
+            struct ggml_backend_graph_cancel_capability * cancel_capability);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
-    // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
-    // The correct way to use this API is to discard the deallocated tensors and create new ones.
+    // Scheduler-owned tensor bindings are detached while their buffers are
+    // still alive, and scheduler-inserted source copies are restored. A
+    // retained graph can therefore be allocated again after another graph;
+    // external/static tensor bindings are preserved.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
     // Set a callback to be called for each resulting node during graph compute
