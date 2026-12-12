@@ -185,6 +185,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     buf->buffer = device->device.createBuffer(buffer_create_info);
+    // Establish ownership before allocation, mapping, or binding can fail.
+    buf->device = device;
+    buf->size = size;
 
     vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
 
@@ -204,7 +207,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
         } catch (vk::SystemError& e) {
             GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
-            device->device.destroyBuffer(buf->buffer);
             return {};
         }
         vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
@@ -228,7 +230,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         }
         if (memory_type_idx == 32) {
             GGML_LOG_WARN("ggml_vulkan: Memory type for host allocation not found\n");
-            device->device.destroyBuffer(buf->buffer);
             return {};
         }
 
@@ -263,7 +264,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                     // loop and retry
                     // during last attempt throw the exception
                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
-                        device->device.destroyBuffer(buf->buffer);
                         throw e;
                     }
                 }
@@ -276,7 +276,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     if (!buf->device_memory) {
-        device->device.destroyBuffer(buf->buffer);
         throw vk::OutOfDeviceMemoryError("No suitable memory type found");
     }
 
@@ -298,9 +297,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
-
-    buf->device = device;
-    buf->size = size;
 
     if (device->buffer_device_address) {
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
