@@ -6897,6 +6897,10 @@ static enum ggml_status ggml_vk_instance_init_impl() try {
             return GGML_STATUS_SUCCESS;
         }
     }
+    if (vk_instance.device_indices.size() > GGML_VK_MAX_DEVICES) {
+        GGML_LOG_ERROR("ggml_vulkan: device count exceeds the supported limit (%d)\n", GGML_VK_MAX_DEVICES);
+        throw ggml_backend_exception { GGML_STATUS_FAILED, 0 };
+    }
     GGML_LOG_DEBUG("ggml_vulkan: Found %zu Vulkan devices:\n", vk_instance.device_indices.size());
 
     size_t host_buffer_import_count = 0;
@@ -16514,7 +16518,7 @@ enum ggml_status ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit_compute(ctx, compute_ctx, ctx->fence);
             const enum ggml_status status = ggml_vk_wait_for_fence(ctx);
-            if (status != GGML_STATUS_SUCCESS) {
+            if (status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
                 return status;
             }
         } else {
@@ -18508,14 +18512,25 @@ static void ggml_vk_start_keepalive(ggml_backend_vk_context * ctx) {
     GGML_LOG_INFO("ggml_vulkan: GGML_VK_KEEPALIVE=%ds on %s\n", s, ctx->device->name.c_str());
 
     vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, 4, vk::MemoryPropertyFlagBits::eDeviceLocal);
-    ctx->keepalive_thread = std::thread([buf, stop = ctx->keepalive_stop.get_future(), s]() mutable {
+    ctx->keepalive_thread = std::thread([buf, device = ctx->device, stop = ctx->keepalive_stop.get_future(), s]() mutable {
         while (stop.wait_for(std::chrono::seconds(s)) == std::future_status::timeout) {
             try {
                 ggml_vk_buffer_memset(buf, 0, 0, 4);
-            } catch (const std::exception & e) {
-                GGML_LOG_WARN("ggml_vulkan: keepalive stopped: %s\n", e.what());
+            } catch (const ggml_backend_exception & error) {
+                ggml_vk_record_device_status(device, error.status, error.native_error);
+                GGML_LOG_WARN("ggml_vulkan: keepalive stopped after backend failure\n");
+                return;
+            } catch (const vk::SystemError & error) {
+                const vk::Result result = static_cast<vk::Result>(error.code().value());
+                ggml_vk_record_device_status(device, ggml_vk_status(result), static_cast<int64_t>(result));
+                GGML_LOG_WARN("ggml_vulkan: keepalive stopped: %s\n", error.what());
+                return;
+            } catch (const std::bad_alloc &) {
+                ggml_vk_record_device_status(device, GGML_STATUS_ALLOC_FAILED, 0);
+                GGML_LOG_WARN("ggml_vulkan: keepalive stopped after allocation failure\n");
                 return;
             } catch (...) {
+                ggml_vk_record_device_status(device, GGML_STATUS_EXECUTION_FAILED, 0);
                 GGML_LOG_WARN("ggml_vulkan: keepalive stopped after backend failure\n");
                 return;
             }
@@ -20310,15 +20325,14 @@ static bool ggml_backend_vk_test_gate_enqueue_wait(ggml_backend_t backend, void 
 
     const uint64_t wait_value = 1;
     vk::TimelineSemaphoreSubmitInfo timeline_info{ 1, &wait_value, 0, nullptr };
-    vk::PipelineStageFlags stage = ctx->device->compute_queue.stage_flags;
+    vk::PipelineStageFlags stage = ctx->device->compute_queue->stage_flags;
     vk::SubmitInfo submit_info{
         1, &gate->semaphore, &stage,
         0, nullptr,
         0, nullptr,
     };
     submit_info.setPNext(&timeline_info);
-    std::lock_guard<std::mutex> guard(queue_mutex);
-    ctx->device->compute_queue.queue.submit({ submit_info }, {});
+    ctx->device->compute_queue->handle->submit({ submit_info }, {});
     ctx->submit_pending = true;
     ctx->compute_submit_pending = true;
     ctx->compute_pending_completion_value = 0;

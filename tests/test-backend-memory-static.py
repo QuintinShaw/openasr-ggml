@@ -585,5 +585,34 @@ class BackendMemoryStaticContract(unittest.TestCase):
         self.assertIn("GGML_STATUS_DEVICE_LOST", mapper)
 
 
+    def test_vulkan_buffer_construction_establishes_raii_before_fallible_work(self) -> None:
+        allocator = self.vulkan_buffers[
+            self.vulkan_buffers.index("static vk_buffer ggml_vk_create_buffer(") :
+            self.vulkan_buffers.index("vk_buffer ggml_vk_create_buffer_check(")
+        ]
+        owned = allocator.index("buf->size = size", allocator.index("createBuffer(buffer_create_info)"))
+        for fallible in ("getBufferMemoryRequirements", "allocateMemory", "mapMemory", "bindBufferMemory"):
+            self.assertLess(owned, allocator.index(fallible))
+        self.assertNotIn("device->device.destroyBuffer(buf->buffer)", allocator)
+
+    def test_vulkan_device_limit_is_checked_before_fixed_array_use(self) -> None:
+        init = self.vulkan[
+            self.vulkan.index("static enum ggml_status ggml_vk_instance_init_impl()") :
+            self.vulkan.index("void ggml_vk_instance_init()")
+        ]
+        self.assertIn("vk_instance.device_indices.size() > GGML_VK_MAX_DEVICES", init)
+        self.assertIn("throw ggml_backend_exception", init)
+
+    def test_vulkan_keepalive_reports_terminal_worker_errors(self) -> None:
+        worker = self.vulkan[
+            self.vulkan.index("static void ggml_vk_start_keepalive(") :
+            self.vulkan.index("ggml_backend_t ggml_backend_vk_init(")
+        ]
+        self.assertIn("catch (const ggml_backend_exception & error)", worker)
+        self.assertIn("catch (const vk::SystemError & error)", worker)
+        self.assertIn("ggml_vk_record_device_status(device, ggml_vk_status(result)", worker)
+        self.assertIn("ggml_vk_record_device_status(device, GGML_STATUS_EXECUTION_FAILED", worker)
+
+
 if __name__ == "__main__":
     unittest.main()

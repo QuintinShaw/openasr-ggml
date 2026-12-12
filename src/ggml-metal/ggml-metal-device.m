@@ -2152,6 +2152,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
+            // Precise Q8 uses F32 shared tiles in the non-vector kernel. If
+            // even one simdgroup exceeds the device limit, let the scheduler
+            // use another backend instead of aborting during command encoding.
+            if (op->src[5] == NULL && op->src[1]->type == GGML_TYPE_Q8_0 &&
+                ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) {
+                const size_t min_smem = GGML_PAD((OP_FLASH_ATTN_EXT_NQPSG *
+                    (2 * op->src[0]->ne[0] + 2 * GGML_PAD(op->src[2]->ne[0], 64) +
+                     4 * OP_FLASH_ATTN_EXT_NCPSG) + 2 * 16 * 32) * sizeof(ggml_fp16_t), 16);
+                if (min_smem > dev->props.max_theadgroup_memory_size) return false;
+            }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
