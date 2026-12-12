@@ -4,11 +4,71 @@
 
 #include "ggml-backend.h"
 
+#ifdef __cplusplus
+#include <new>
+
+// Typed native failure used only inside C++ backend implementations. Every
+// public C entry point invokes provider callbacks through the helpers below,
+// so this exception is translated back to ggml_status before it can cross the
+// C ABI. native_error remains provider-defined diagnostic data; policy uses
+// status and the existing memory-health contract.
+#if defined(__GNUC__) || defined(__clang__)
+struct __attribute__((visibility("default"))) ggml_backend_exception {
+#else
+struct ggml_backend_exception {
+#endif
+    enum ggml_status status;
+    int64_t native_error;
+};
+
+template <typename Callback>
+static inline enum ggml_status ggml_backend_noexcept_status(Callback && callback) noexcept {
+    try {
+        return callback();
+    } catch (const ggml_backend_exception & error) {
+        return error.status;
+    } catch (const std::bad_alloc &) {
+        return GGML_STATUS_ALLOC_FAILED;
+    } catch (...) {
+        return GGML_STATUS_EXECUTION_FAILED;
+    }
+}
+
+template <typename Result, typename Callback>
+static inline Result ggml_backend_noexcept_or(Callback && callback, Result fallback) noexcept {
+    try {
+        return callback();
+    } catch (...) {
+        return fallback;
+    }
+}
+
+template <typename Callback>
+static inline void ggml_backend_noexcept_void(Callback && callback) noexcept {
+    try {
+        callback();
+    } catch (...) {
+        // Destruction and legacy void callbacks have no result channel. Their
+        // public wrappers are process-safe; status-returning operations use
+        // ggml_backend_noexcept_status instead and never silently succeed.
+    }
+}
+#endif
+
+#ifndef OPENASR_BACKEND_ABI_V1
+#define OPENASR_BACKEND_ABI_V1 ""
+#endif
+#ifndef OPENASR_BACKEND_PROVIDER_V1
+#define OPENASR_BACKEND_PROVIDER_V1 ""
+#endif
+
 #ifdef  __cplusplus
 extern "C" {
 #endif
 
-    #define GGML_BACKEND_API_VERSION 3
+    // The buffer type and graph optimization interfaces changed layout.
+    // Reject older dynamically loaded providers before reading those interfaces.
+    #define GGML_BACKEND_API_VERSION 4
 
     //
     // Backend buffer type
@@ -118,6 +178,67 @@ extern "C" {
     // Backend (stream)
     //
 
+    // Merge queue submission with the terminal completion/drain result. Keep
+    // the strongest concrete failure: a poison repeat after device loss must
+    // not erase the causal DEVICE_LOST, and cancellation must never hide a
+    // capacity/validation/provider failure observed at the same boundary.
+    static inline enum ggml_status ggml_backend_status_merge(
+            enum ggml_status submitted, enum ggml_status completed) {
+        if (submitted == GGML_STATUS_DEVICE_LOST || completed == GGML_STATUS_DEVICE_LOST) return GGML_STATUS_DEVICE_LOST;
+        if (submitted == GGML_STATUS_BACKEND_POISONED || completed == GGML_STATUS_BACKEND_POISONED) return GGML_STATUS_BACKEND_POISONED;
+        if (submitted == GGML_STATUS_EXECUTION_FAILED || completed == GGML_STATUS_EXECUTION_FAILED) return GGML_STATUS_EXECUTION_FAILED;
+        if (submitted == GGML_STATUS_ALLOC_FAILED || completed == GGML_STATUS_ALLOC_FAILED) return GGML_STATUS_ALLOC_FAILED;
+        if (submitted == GGML_STATUS_FAILED || completed == GGML_STATUS_FAILED) return GGML_STATUS_FAILED;
+        if (submitted == GGML_STATUS_ABORTED || completed == GGML_STATUS_ABORTED) return GGML_STATUS_ABORTED;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // Compute-scoped cancellation state shared by native backend adapters.
+    // The public backend layer installs and clears this state on the same host
+    // thread around one synchronous graph-compute call. Backends may poll it at
+    // safe submission boundaries; once observed, cancellation stays sticky
+    // until the public layer clears the context after draining pending work.
+    struct ggml_backend_abort_context {
+        ggml_abort_callback callback;
+        void * callback_data;
+        struct ggml_backend_graph_cancel_capability * cancel_capability;
+        bool observed;
+    };
+
+    static inline void ggml_backend_abort_context_set(
+            struct ggml_backend_abort_context * ctx,
+            ggml_abort_callback callback, void * callback_data,
+            struct ggml_backend_graph_cancel_capability * cancel_capability) {
+        ctx->callback = callback;
+        ctx->callback_data = callback != NULL ? callback_data : NULL;
+        ctx->cancel_capability = callback != NULL ? cancel_capability : NULL;
+        ctx->observed = false;
+    }
+
+    static inline void ggml_backend_abort_context_mark_native(
+            struct ggml_backend_abort_context * ctx,
+            enum ggml_backend_graph_cancel_observation_granularity observation_granularity) {
+        if (ctx->callback != NULL && ctx->cancel_capability != NULL) {
+            ctx->cancel_capability->mechanism = GGML_BACKEND_GRAPH_CANCEL_NATIVE;
+            ctx->cancel_capability->observation_granularity = observation_granularity;
+        }
+    }
+
+    static inline bool ggml_backend_abort_context_requested(struct ggml_backend_abort_context * ctx) {
+        if (!ctx->observed && ctx->callback != NULL) {
+            ctx->observed = ctx->callback(ctx->callback_data);
+        }
+        return ctx->observed;
+    }
+
+    static inline enum ggml_status ggml_backend_abort_context_status(
+            struct ggml_backend_abort_context * ctx, enum ggml_status status) {
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        return ggml_backend_abort_context_requested(ctx) ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
+    }
+
     // passed to graph_optimize so the backend can add allocation dependencies:
     // if the backend executes parts of the graph out of order (e.g. on concurrent streams),
     // it must keep the affected tensors allocated until a node where execution is known to have joined
@@ -143,14 +264,15 @@ extern "C" {
         void (*free)(ggml_backend_t backend);
 
         // (optional) asynchronous tensor data access
-        void (*set_tensor_async)   (ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
-        void (*get_tensor_async)   (ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
-        void (*set_tensor_2d_async)(ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
-        void (*get_tensor_2d_async)(ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
-        bool (*cpy_tensor_async)(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
+        enum ggml_status (*set_tensor_async)   (ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+        enum ggml_status (*get_tensor_async)   (ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+        enum ggml_status (*set_tensor_2d_async)(ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+        enum ggml_status (*get_tensor_2d_async)(ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+        enum ggml_status (*cpy_tensor_async)(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 
-        // (optional) complete all pending operations (required if the backend supports async operations)
-        void (*synchronize)(ggml_backend_t backend);
+        // (optional) complete all pending operations. A successful return means
+        // the operation's terminal status was observed and no work remains pending.
+        enum ggml_status (*synchronize)(ggml_backend_t backend);
 
         // (optional) graph plans (not used currently)
         // compute graph with a plan
@@ -164,11 +286,10 @@ extern "C" {
         // compute graph (always async if supported by the backend)
         enum ggml_status          (*graph_compute)     (ggml_backend_t backend, struct ggml_cgraph * cgraph);
 
-        // (optional) event synchronization
-        // record an event on this stream
-        void (*event_record)(ggml_backend_t backend, ggml_backend_event_t event);
-        // wait for an event on on a different stream
-        void (*event_wait)  (ggml_backend_t backend, ggml_backend_event_t event);
+        // Event submission is typed so scheduler boundaries can preserve a
+        // backend error instead of converting it to a process-wide failure.
+        enum ggml_status (*event_record_status) (ggml_backend_t backend, ggml_backend_event_t event);
+        enum ggml_status (*event_wait_status)   (ggml_backend_t backend, ggml_backend_event_t event);
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
@@ -233,7 +354,7 @@ extern "C" {
         // (optional) event synchronization
         ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
         void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
-        void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
+        enum ggml_status     (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
     };
 
     struct ggml_backend_device {
@@ -277,6 +398,14 @@ extern "C" {
 #        define GGML_BACKEND_DL_IMPL(reg_fn)                             \
             extern "C" {                                                 \
             GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void); \
+            GGML_BACKEND_API const char * openasr_ggml_backend_abi_v1(void); \
+            GGML_BACKEND_API const char * openasr_ggml_backend_provider_v1(void); \
+            }                                                            \
+            const char * openasr_ggml_backend_abi_v1(void) {              \
+                return OPENASR_BACKEND_ABI_V1;                            \
+            }                                                            \
+            const char * openasr_ggml_backend_provider_v1(void) {         \
+                return OPENASR_BACKEND_PROVIDER_V1;                       \
             }                                                            \
             ggml_backend_reg_t ggml_backend_init(void) {                 \
                 return reg_fn();                                         \
@@ -291,6 +420,14 @@ extern "C" {
 #    else
 #        define GGML_BACKEND_DL_IMPL(reg_fn)                              \
             GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void);  \
+            GGML_BACKEND_API const char * openasr_ggml_backend_abi_v1(void); \
+            GGML_BACKEND_API const char * openasr_ggml_backend_provider_v1(void); \
+            const char * openasr_ggml_backend_abi_v1(void) {               \
+                return OPENASR_BACKEND_ABI_V1;                             \
+            }                                                             \
+            const char * openasr_ggml_backend_provider_v1(void) {          \
+                return OPENASR_BACKEND_PROVIDER_V1;                        \
+            }                                                             \
             ggml_backend_reg_t                  ggml_backend_init(void) { \
                 return reg_fn();                                          \
             }

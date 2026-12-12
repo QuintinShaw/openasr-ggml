@@ -85,6 +85,8 @@ endif()
 option(BUILD_SHARED_LIBS           "ggml: build shared libraries" ${BUILD_SHARED_LIBS_DEFAULT})
 option(GGML_BACKEND_DL             "ggml: build backends as dynamic libraries (requires BUILD_SHARED_LIBS)" OFF)
 set(GGML_BACKEND_DIR "" CACHE PATH "ggml: directory to load dynamic backends from (requires GGML_BACKEND_DL")
+option(OPENASR_VERIFIED_BACKEND_LOADING_ONLY
+       "OpenASR: disable unverified backend loading and directory scans" OFF)
 
 #
 # option list
@@ -493,6 +495,7 @@ if (MSVC)
         configure_msvc_target(test-mul-mat)
         configure_msvc_target(test-arange)
         configure_msvc_target(test-backend-ops)
+        configure_msvc_target(test-backend-vulkan-lifecycle)
         configure_msvc_target(test-cont)
         configure_msvc_target(test-conv-transpose)
         configure_msvc_target(test-conv-transpose-1d)

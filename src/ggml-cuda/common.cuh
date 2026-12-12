@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
@@ -25,6 +26,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -207,18 +209,36 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
-[[noreturn]]
-void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
+enum ggml_status ggml_cuda_status(cudaError_t error);
+#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM)
+enum ggml_status ggml_cuda_driver_status(CUresult error);
+#endif
 
-#define CUDA_CHECK_GEN(err, success, error_fn)                                      \
+[[noreturn]]
+void ggml_cuda_error(
+    const char * stmt, const char * func, const char * file, int line,
+    enum ggml_status status, int64_t native_error, const char * msg);
+[[noreturn]]
+void ggml_cuda_abort(
+    const char * func, const char * file, int line, const char * format, ...);
+
+// CUDA/HIP backend code is reached through public C callbacks. Provider
+// invariants and unsupported-shape failures must become typed execution
+// failures at that seam, never a process-wide abort that Rust cannot catch.
+#undef GGML_ABORT
+#define GGML_ABORT(...) ggml_cuda_abort(__func__, __FILE__, __LINE__, __VA_ARGS__)
+
+#define CUDA_CHECK_GEN(err, success, error_fn, status_expr)                         \
      do {                                                                           \
         auto err_ = (err);                                                          \
         if (err_ != (success)) {                                                    \
-            ggml_cuda_error(#err, __func__, __FILE__, __LINE__, error_fn(err_));    \
+            ggml_cuda_error(                                                        \
+                #err, __func__, __FILE__, __LINE__, (status_expr),                  \
+                (int64_t) err_, error_fn(err_));                                    \
         }                                                                           \
     } while (0)
 
-#define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
+#define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString, ggml_cuda_status(err_))
 
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -242,10 +262,14 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     }
 #endif // CUDART_VERSION >= 12000
 
-#define CUBLAS_CHECK(err) CUDA_CHECK_GEN(err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str)
+#define CUBLAS_CHECK(err) CUDA_CHECK_GEN(                                            \
+    err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str,                                \
+    err_ == CUBLAS_STATUS_ALLOC_FAILED ? GGML_STATUS_ALLOC_FAILED                    \
+                                       : GGML_STATUS_EXECUTION_FAILED)
 
 #ifdef GGML_USE_NCCL
-#define NCCL_CHECK(err) CUDA_CHECK_GEN(err, ncclSuccess, ncclGetErrorString)
+#define NCCL_CHECK(err) CUDA_CHECK_GEN(                                              \
+    err, ncclSuccess, ncclGetErrorString, GGML_STATUS_EXECUTION_FAILED)
 #endif // GGML_USE_NCCL
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM)
@@ -254,7 +278,8 @@ static const char * cu_get_error_str(CUresult err) {
     cuGetErrorString(err, &err_str);
     return err_str;
 }
-#define CU_CHECK(err) CUDA_CHECK_GEN(err, CUDA_SUCCESS, cu_get_error_str)
+#define CU_CHECK(err) CUDA_CHECK_GEN(                                                \
+    err, CUDA_SUCCESS, cu_get_error_str, ggml_cuda_driver_status(err_))
 #endif
 
 #if !defined(GGML_USE_HIP)
@@ -1376,6 +1401,11 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual size_t committed_size() const = 0;
+    virtual size_t used_size() const = 0;
+    virtual size_t cached_size() const = 0;
+    virtual enum ggml_status trim() = 0;
+    virtual enum ggml_status release() = 0;
 };
 
 template<typename T>
@@ -1395,7 +1425,7 @@ struct ggml_cuda_pool_alloc {
 
     ~ggml_cuda_pool_alloc() {
         if (ptr != nullptr) {
-            pool->free(ptr, actual_size);
+            ggml_backend_noexcept_void([&]() { pool->free(ptr, actual_size); });
         }
     }
 
@@ -1435,12 +1465,340 @@ struct ggml_tensor_extra_gpu {
 #define USE_CUDA_GRAPH
 #endif
 
-// defined in graph.cuh
-struct ggml_cuda_graph;
-struct ggml_cuda_stream_context;
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#define USE_CUDA_GRAPH_CLUSTER_CHECK
+struct ggml_cuda_graph_cluster {
+    size_t node;
+    uint32_t x, y, z;
+    bool operator==(const ggml_cuda_graph_cluster & other) const {
+        return node == other.node && x == other.x && y == other.y && z == other.z;
+    }
+};
+#endif
+
+struct ggml_cuda_graph {
+#ifdef USE_CUDA_GRAPH
+    void release_hip_mixed() {
+#if defined(GGML_USE_HIP)
+        if (!hip_fragments.empty()) {
+            if (graph == hip_fragments[0].graph) {
+                graph = nullptr;
+            }
+            if (instance == hip_fragments[0].instance) {
+                instance = nullptr;
+            }
+        }
+        cudaError_t first_error = cudaSuccess;
+        for (hip_fragment & fragment : hip_fragments) {
+            if (fragment.instance != nullptr) {
+                const cudaError_t status = cudaGraphExecDestroy(fragment.instance);
+                fragment.instance = nullptr;
+                if (status != cudaSuccess && first_error == cudaSuccess) {
+                    first_error = status;
+                }
+            }
+            if (fragment.graph != nullptr) {
+                const cudaError_t status = cudaGraphDestroy(fragment.graph);
+                fragment.graph = nullptr;
+                if (status != cudaSuccess && first_error == cudaSuccess) {
+                    first_error = status;
+                }
+            }
+        }
+        hip_fragments.clear();
+        hip_replay_plan.clear();
+        hip_eager_gemm_nodes = false;
+        if (first_error != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+#endif
+    }
+
+    void release() {
+        enum ggml_status status = GGML_STATUS_SUCCESS;
+        const auto cleanup = [&](auto && callback) {
+            const enum ggml_status current = ggml_backend_noexcept_status([&]() {
+                callback();
+                return GGML_STATUS_SUCCESS;
+            });
+            status = ggml_backend_status_merge(status, current);
+        };
+        cleanup([&]() { release_hip_mixed(); });
+        if (instance != nullptr) {
+            cleanup([&]() {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+                instance = nullptr;
+            });
+        }
+        if (graph != nullptr) {
+            cleanup([&]() {
+                CUDA_CHECK(cudaGraphDestroy(graph));
+                graph = nullptr;
+            });
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            throw ggml_backend_exception { status, 0 };
+        }
+    }
+
+    ~ggml_cuda_graph() {
+        ggml_backend_noexcept_void([&]() { release(); });
+    }
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t instance = nullptr;
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    std::vector<ggml_cuda_graph_cluster> clusters;
+#endif
+    size_t num_nodes = 0;
+    std::vector<cudaGraphNode_t> nodes;
+    bool disable_due_to_gpu_arch = false;
+    bool warmup_complete = false;
+    bool property_baseline = false;
+    // HIP hipBLASLt GEMMs cannot join a capturing stream. Those nodes run
+    // eagerly between capture fragments. Reuse launches the kept fragment
+    // executables in order, interleaved with the same GEMMs; graph/instance
+    // alias the first fragment so observation still sees one executable.
+    bool hip_eager_gemm_nodes = false;
+#if defined(GGML_USE_HIP)
+    struct hip_fragment {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t instance = nullptr;
+    };
+    struct hip_replay_step {
+        bool is_fragment = false;
+        int index = -1;
+    };
+    std::vector<hip_fragment> hip_fragments;
+    std::vector<hip_replay_step> hip_replay_plan;
+#endif
+    uint64_t uid = 0;
+    uint64_t executable_generation = 0;
+    uint32_t last_executable_change = GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_NONE_V1;
+    int64_t last_used_time = 0;
+    // Capture identity only. Do not store a full ggml_tensor: HIP/CUDA write
+    // tensor->extra (and sometimes name) on every launch, which is not a
+    // topology change. v0.1.36 skipped this compare on uid reuse; keying by
+    // uid removed that short-circuit, so a full-tensor memcmp recaptured
+    // every decode step.
+    struct node_properties {
+        ggml_type type;
+        ggml_op   op;
+        int32_t   flags;
+        int32_t   op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
+        int64_t   ne[GGML_MAX_DIMS];
+        size_t    nb[GGML_MAX_DIMS];
+        const void * buffer;
+        const void * data;
+        const void * view_src;
+        size_t       view_offs;
+        void *   node_src_data_ptrs[GGML_MAX_SRC];
+        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+    };
+    std::vector<node_properties> node_props;
+
+    bool is_enabled() const {
+        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
+        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || ggml_cuda_pool_debug_enabled());
+    }
+#endif
+};
+
+struct ggml_cuda_concurrent_event {
+    std::vector<cudaEvent_t> join_events;
+    cudaEvent_t              fork_event = nullptr;
+
+    int                                          n_streams = 0;
+    std::unordered_map<const ggml_tensor *, int> stream_mapping;
+
+    // Original order of nodes in this concurrent region (before interleaving)
+    // Used to restore grouping for fusion within streams
+    std::vector<const ggml_tensor *> original_order;
+
+    const ggml_tensor * join_node;
+
+    ggml_cuda_concurrent_event() = default;
+
+    ggml_cuda_concurrent_event(const ggml_cuda_concurrent_event &) = delete;
+    ggml_cuda_concurrent_event & operator=(const ggml_cuda_concurrent_event &) = delete;
+
+    explicit ggml_cuda_concurrent_event(int n_streams) : n_streams(n_streams) {
+        join_events.resize(n_streams);
+
+        for (size_t i = 0; i < join_events.size(); ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&join_events[i], cudaEventDisableTiming));
+        }
+
+        CUDA_CHECK(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+    }
+
+    ggml_cuda_concurrent_event(ggml_cuda_concurrent_event && other) noexcept
+    : join_events(std::move(other.join_events))
+    , fork_event(other.fork_event)
+    , n_streams(other.n_streams)
+    , stream_mapping(std::move(other.stream_mapping))
+    , original_order(std::move(other.original_order))
+    , join_node(other.join_node) {
+        other.fork_event = nullptr;
+    }
+
+    // 1. check if any branches write to overlapping memory ranges (except the join node)
+    // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
+    // we assume all nodes have the same buffer
+    bool is_valid() const {
+        std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
+        write_ranges.resize(n_streams);
+
+        // get join_node's memory range to exclude from overlap checking.
+        // multiple nodes can use join_node's buffer; we synchronize on the join node.
+        const ggml_tensor * join_t     = join_node->view_src ? join_node->view_src : join_node;
+        const int64_t       join_start = (int64_t) join_t->data;
+        const int64_t       join_end   = join_start + ggml_nbytes(join_t);
+
+        for (const auto & [tensor, stream] : stream_mapping) {
+            const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
+            const int64_t       t_start = (int64_t) t->data;
+            const int64_t       t_end   = t_start + ggml_nbytes(t);
+
+            // skip tensors that overlap with join_node's buffer.
+            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
+                continue;
+            }
+
+            // concurrent streams begin from 1
+            write_ranges[stream - 1].emplace_back(t_start, t_end);
+        }
+
+        for (int i = 0; i < n_streams; ++i) {
+            // sorts first by start then by end of write range
+            std::sort(write_ranges[i].begin(), write_ranges[i].end());
+        }
+
+        bool writes_overlap = false;
+        bool dependent_srcs = false;
+        for (const auto & [tensor, stream] : stream_mapping) {
+            const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
+            const int64_t       t_start = (int64_t) t->data;
+            const int64_t       t_end   = t_start + ggml_nbytes(t);
+
+            // skip tensors that overlap with join_node's buffer
+            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
+                continue;
+            }
+
+            // check if this buffer's write data overlaps with another stream's
+            std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
+            for (int i = 0; i < n_streams; ++i) {
+                if (i == stream - 1) {
+                    continue;
+                }
+                auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
+
+                if (it != write_ranges[i].end()) {
+                    const std::pair<int64_t, int64_t> & other = *it;
+
+                    // std::lower_bound returns the first element where other >= data_range (lexicographically).
+                    // This guarantees other.first >= data_range.first.
+                    // Therefore, overlap occurs iff other.first < data_range.second
+                    // (i.e., the other range starts before this range ends).
+                    if (other.first < data_range.second) {
+                        GGML_LOG_DEBUG("Writes overlap for %s", tensor->name);
+                        writes_overlap = true;
+                        break;
+                    }
+                }
+            }
+
+            //check if all srcs are either in branch or don't have a branch
+            for (int i = 0; i < GGML_MAX_SRC; ++i) {
+                if (!tensor->src[i]) {
+                    continue;
+                }
+
+                auto it = stream_mapping.find(tensor->src[i]);
+
+                if (it == stream_mapping.end()) {
+                    continue;
+                }
+
+                if (it->second != stream) {
+                    dependent_srcs = true;
+                    break;
+                }
+            }
+
+            if (dependent_srcs || writes_overlap) {
+                break;
+            }
+        }
+
+        return !writes_overlap && !dependent_srcs;
+    }
+
+    void release() {
+        enum ggml_status status = GGML_STATUS_SUCCESS;
+        const auto cleanup = [&](auto && callback) {
+            const enum ggml_status current = ggml_backend_noexcept_status([&]() {
+                callback();
+                return GGML_STATUS_SUCCESS;
+            });
+            status = ggml_backend_status_merge(status, current);
+        };
+        if (fork_event != nullptr) {
+            cleanup([&]() {
+                CUDA_CHECK(cudaEventDestroy(fork_event));
+                fork_event = nullptr;
+            });
+        }
+        for (cudaEvent_t & event : join_events) {
+            if (event != nullptr) {
+                cleanup([&]() {
+                    CUDA_CHECK(cudaEventDestroy(event));
+                    event = nullptr;
+                });
+            }
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            throw ggml_backend_exception { status, 0 };
+        }
+    }
+
+    ~ggml_cuda_concurrent_event() {
+        ggml_backend_noexcept_void([&]() { release(); });
+    }
+};
+
+struct ggml_cuda_stream_context {
+    std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+
+    void reset() {
+        enum ggml_status status = GGML_STATUS_SUCCESS;
+        for (auto it = concurrent_events.begin(); it != concurrent_events.end();) {
+            const enum ggml_status current = ggml_backend_noexcept_status([&]() {
+                it->second.release();
+                return GGML_STATUS_SUCCESS;
+            });
+            status = ggml_backend_status_merge(status, current);
+            if (current == GGML_STATUS_SUCCESS) {
+                it = concurrent_events.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            throw ggml_backend_exception { status, 0 };
+        }
+    }
+};
 
 struct ggml_backend_cuda_context {
     int device;
+    enum ggml_status terminal_status = GGML_STATUS_SUCCESS;
+    enum ggml_status last_ggml_status = GGML_STATUS_SUCCESS;
+    int64_t last_native_error = 0;
+    bool memory_quarantined = false;
+    uint64_t quarantine_generation = 0;
+    struct ggml_backend_abort_context abort = {};
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
@@ -1455,15 +1813,58 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from ggml_graph_capture_uid to the native captured graph. Views share
+    // the owner's uid; scheduler splits mint a new uid after detaching view_src.
+    // Keying by uid keeps identity across ggml arena reuse of the cgraph object.
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
-    int64_t next_graph_eviction_time = 0;
-    int64_t last_graph_use_time = 0;
+    int64_t last_graph_eviction_sweep = 0;
+    uint64_t last_cuda_graph_executable_generation = 0;
 
-    // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(uint64_t capture_uid) {
+        const int64_t time_now = ggml_time_us();
+
+        // sweep every 5s, evicting cuda graphs unused for >=10s.
+        // Graphs that still have an instantiated executable are a live
+        // observation generation: dropping them makes host lifecycle evidence
+        // fail-closed with GraphTrackingDisappeared / CaptureExecutableDisappeared
+        // (resident encoder graphs go idle while a decoder runs).
+        if (time_now - last_graph_eviction_sweep >= 5'000'000) {
+            last_graph_eviction_sweep = time_now;
+            for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+                if (it->second->instance == nullptr &&
+                    time_now - it->second->last_used_time >= 10'000'000) {
+                    ggml_cuda_set_device(device);
+                    it->second->release();
+                    it = cuda_graphs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        auto it = cuda_graphs.find(capture_uid);
+        if (it == cuda_graphs.end()) {
+            it = cuda_graphs.emplace(capture_uid, std::make_unique<ggml_cuda_graph>()).first;
+        }
+        it->second->last_used_time = time_now;
+        return it->second.get();
+    }
+
+    const ggml_cuda_graph * find_cuda_graph(uint64_t capture_uid) const {
+        const auto it = cuda_graphs.find(capture_uid);
+        return it == cuda_graphs.end() ? nullptr : it->second.get();
+    }
+
+    bool record_cuda_graph_executable_change(ggml_cuda_graph * graph, uint32_t change) {
+        if (graph == nullptr ||
+            last_cuda_graph_executable_generation == std::numeric_limits<uint64_t>::max()) {
+            return false;
+        }
+        graph->executable_generation = ++last_cuda_graph_executable_generation;
+        graph->last_executable_change = change;
+        return true;
+    }
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -1477,6 +1878,7 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
+    void release();
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

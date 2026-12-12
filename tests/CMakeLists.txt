@@ -168,6 +168,98 @@ target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
 add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
+if (GGML_VULKAN)
+    # Vulkan registry/device/backend publication and teardown stress.
+    set(TEST_TARGET test-backend-vulkan-lifecycle)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    add_test(
+        NAME test-backend-vulkan-instance-retry
+        COMMAND $<TARGET_FILE:${TEST_TARGET}> --retry-after-failure)
+
+    set(TEST_TARGET test-backend-vulkan-cancel-isolation)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+
+    set(TEST_TARGET test-backend-vulkan-prior-pending-cancel)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+endif()
+
+if ((GGML_CUDA AND GGML_CUDA_GRAPHS) OR (GGML_HIP AND GGML_HIP_GRAPHS))
+    # CUDA and HIP share the ggml-cuda graph implementation. Build the same
+    # hardware contract test against the concrete provider selected here so a
+    # backend cannot silently drift from submission-checkpoint capture to
+    # graph-completion replay semantics.
+    set(TEST_TARGET test-backend-cuda-graph-cancel-contract)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    if (GGML_HIP)
+        target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-hip ggml-cpu Threads::Threads)
+    else()
+        target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-cuda ggml-cpu Threads::Threads)
+    endif()
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+endif()
+
+if (GGML_RPC AND UNIX)
+    set(TEST_TARGET test-backend-rpc-disconnect)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-rpc Threads::Threads)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    set_tests_properties(${TEST_TARGET} PROPERTIES TIMEOUT 30)
+endif()
+
+# shared backend graph cancellation contract
+set(TEST_TARGET test-backend-cancel)
+add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+target_include_directories(${TEST_TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+
+# versioned native captured-graph lifecycle observation ABI
+set(TEST_TARGET test-backend-graph-lifecycle)
+add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+target_include_directories(${TEST_TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+
+# versioned backend physical-memory ABI and frozen scheduler-plan contract
+set(TEST_TARGET test-backend-memory)
+add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_test(
+        NAME test-backend-memory-static
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-backend-memory-static.py)
+    add_test(
+        NAME test-backend-graph-lifecycle-static
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-backend-graph-lifecycle-static.py)
+    add_test(
+        NAME test-backend-plugin-identity-static
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-backend-plugin-identity-static.py)
+endif()
+
+# The dynamic loader must reject providers built against the previous interface
+# while accepting a provider built from the current headers.
+if (GGML_BACKEND_DL AND NOT OPENASR_VERIFIED_BACKEND_LOADING_ONLY AND TARGET ggml-cpu)
+    add_library(test-backend-old-abi-plugin MODULE test-backend-old-abi-plugin.c)
+    add_executable(test-backend-abi test-backend-abi.c)
+    target_link_libraries(test-backend-abi PRIVATE ggml)
+    add_test(NAME test-backend-abi COMMAND $<TARGET_FILE:test-backend-abi>
+        $<TARGET_FILE:test-backend-old-abi-plugin> $<TARGET_FILE:ggml-cpu>)
+endif()
+
+# bounded GGUF parser C ABI and typed-limit smoke contract
+set(TEST_TARGET test-gguf-bounded)
+add_executable(${TEST_TARGET} ${TEST_TARGET}.c)
+target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+
 
 if (NOT GGML_BACKEND_DL)
     #

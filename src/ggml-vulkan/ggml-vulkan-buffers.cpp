@@ -36,13 +36,21 @@ ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface = {
     /* .is_host             = */ NULL,
 };
 
-static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags) {
+std::vector<uint32_t> ggml_vk_find_memory_properties(
+        const vk::PhysicalDeviceMemoryProperties * mem_props,
+        const vk::MemoryRequirements * mem_req,
+        vk::MemoryPropertyFlags flags,
+        uint32_t allocation_heap_index,
+        vk::MemoryPropertyFlags exclude_flags) {
     std::vector<uint32_t> indices;
 
     for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
         vk::MemoryType memory_type = mem_props->memoryTypes[i];
         if ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
             (flags & memory_type.propertyFlags) == flags &&
+            (exclude_flags == vk::MemoryPropertyFlags{}
+                || (memory_type.propertyFlags & exclude_flags) == vk::MemoryPropertyFlags{}) &&
+            (allocation_heap_index == UINT32_MAX || memory_type.heapIndex == allocation_heap_index) &&
             mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size) {
             indices.push_back(i);
         }
@@ -50,8 +58,98 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+uint32_t ggml_vk_select_default_allocation_heap(const vk_device & device) {
+    const vk::PhysicalDeviceMemoryProperties props = device->physical_device.getMemoryProperties();
+    vk::Buffer probe;
+    vk::MemoryRequirements requirements;
+    try {
+        vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer |
+            vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+        if (device->buffer_device_address) {
+            usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+        }
+        probe = device->device.createBuffer(
+            vk::BufferCreateInfo({}, 1, usage, vk::SharingMode::eExclusive));
+        requirements = device->device.getBufferMemoryRequirements(probe);
+        device->device.destroyBuffer(probe);
+        probe = nullptr;
+    } catch (...) {
+        if (probe) {
+            device->device.destroyBuffer(probe);
+        }
+        throw;
+    }
+    const auto host = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    const auto local = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto largest_heap_with = [&](vk::MemoryPropertyFlags wanted, vk::MemoryPropertyFlags exclude) {
+        uint32_t selected = UINT32_MAX;
+        vk::DeviceSize selected_size = 0;
+        for (uint32_t type_index = 0; type_index < props.memoryTypeCount; ++type_index) {
+            const vk::MemoryType & memory_type = props.memoryTypes[type_index];
+            if ((requirements.memoryTypeBits & (1u << type_index)) == 0 ||
+                    (memory_type.propertyFlags & wanted) != wanted ||
+                    (exclude != vk::MemoryPropertyFlags{}
+                        && (memory_type.propertyFlags & exclude) != vk::MemoryPropertyFlags{})) {
+                continue;
+            }
+            const uint32_t heap_index = memory_type.heapIndex;
+            const vk::DeviceSize heap_size = props.memoryHeaps[heap_index].size;
+            if (selected == UINT32_MAX || heap_size > selected_size ||
+                    (heap_size == selected_size && heap_index < selected)) {
+                selected = heap_index;
+                selected_size = heap_size;
+            }
+        }
+        return selected;
+    };
+
+    // Heap indices are part of the native domain identity even on UMA, so all
+    // default buffer types remain bound to one immutable physical heap. Keep
+    // UMA's existing property preference while selecting the largest matching
+    // heap for the first property class that exists.
+    const vk::MemoryPropertyFlags no_exclude {};
+    if (device->uma) {
+        const std::vector<vk::MemoryPropertyFlags> preferences = { local | host, local, host };
+        for (vk::MemoryPropertyFlags wanted : preferences) {
+            const uint32_t selected = largest_heap_with(wanted, no_exclude);
+            if (selected != UINT32_MAX) {
+                return selected;
+            }
+        }
+        throw std::runtime_error("Vulkan UMA device has no canonical buffer allocation heap");
+    }
+
+    uint32_t selected = UINT32_MAX;
+    if (device->prefer_host_memory) {
+        selected = largest_heap_with(host, no_exclude);
+    } else if (device->disable_host_visible_vidmem) {
+        // ReBAR aliases DeviceLocal as HostVisible. Prefer a heap that still
+        // has a DeviceLocal-only type so discrete VRAM is not the process
+        // working set on Windows.
+        selected = largest_heap_with(local, vk::MemoryPropertyFlagBits::eHostVisible);
+        if (selected == UINT32_MAX) {
+            selected = largest_heap_with(local, no_exclude);
+        }
+    } else {
+        selected = largest_heap_with(local, no_exclude);
+    }
+
+    // A discrete device without a local heap is unusual, but an explicitly
+    // enabled system-memory fallback may still provide a valid canonical
+    // domain. The chosen heap remains immutable after device construction.
+    if (selected == UINT32_MAX && !device->prefer_host_memory && device->allow_sysmem_fallback) {
+        selected = largest_heap_with(host, no_exclude);
+    }
+
+    if (selected == UINT32_MAX) {
+        throw std::runtime_error("Vulkan device has no canonical buffer allocation heap");
+    }
+    return selected;
+}
+
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+                                       void *import_ptr = nullptr, uint32_t allocation_heap_index = UINT32_MAX,
+                                       vk::MemoryPropertyFlags exclude_flags = {}) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -147,7 +245,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
             const auto & req_flags = *it;
 
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags, allocation_heap_index, exclude_flags);
 
             if (memory_type_indices.empty()) {
                 continue;
@@ -188,7 +286,14 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         buf->ptr = import_ptr;
     } else {
         if (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
-            buf->ptr = device->device.mapMemory(buf->device_memory, 0, VK_WHOLE_SIZE);
+            // Staging and host-import allocations must remain mapped even if the
+            // device-local heap also exposes host visibility through ReBAR.
+            const bool skip_rebar_map = allocation_heap_index != UINT32_MAX &&
+                device->skip_rebar_map && !device->uma && !device->prefer_host_memory &&
+                (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+            if (!skip_rebar_map) {
+                buf->ptr = device->device.mapMemory(buf->device_memory, 0, VK_WHOLE_SIZE);
+            }
         }
     }
 
@@ -217,34 +322,60 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
-vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+vk_buffer ggml_vk_create_buffer_device(
+        vk_device & device, size_t size, uint32_t allocation_heap_index) {
+    if (allocation_heap_index == UINT32_MAX) {
+        allocation_heap_index = device->default_allocation_heap_index;
+    }
     vk_buffer buf;
     try {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr, allocation_heap_index);
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
             // If unavailable, fall back to device-local memory.
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
-        } else if (!device->rebar || device->disable_host_visible_vidmem) {
-            if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, nullptr, allocation_heap_index);
+        } else if (device->disable_host_visible_vidmem) {
+            // ReBAR types are DeviceLocal|HostVisible. Matching DeviceLocal
+            // without excluding HostVisible still selects them, and Windows
+            // then counts that VRAM in PeakWorkingSet even without vkMapMemory.
+            vk_buffer invisible;
+            try {
+                invisible = ggml_vk_create_buffer(
+                    device,
+                    size,
+                    {vk::MemoryPropertyFlagBits::eDeviceLocal},
+                    nullptr,
+                    allocation_heap_index,
+                    vk::MemoryPropertyFlagBits::eHostVisible);
+            } catch (const vk::SystemError &) {
+                invisible = {};
+            }
+            if (invisible && invisible->device_memory
+                    && !(invisible->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+                buf = std::move(invisible);
+            } else if (device->allow_sysmem_fallback) {
+                buf = ggml_vk_create_buffer(
+                    device,
+                    size,
+                    {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent},
+                    nullptr,
+                    allocation_heap_index);
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+                throw vk::OutOfDeviceMemoryError("no non-host-visible DeviceLocal memory type");
             }
         } else {
             // use rebar if available, otherwise fallback to device only visible memory
             if (device->allow_sysmem_fallback) {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                            vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, nullptr, allocation_heap_index);
             } else {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal});
+                                                           vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr, allocation_heap_index);
             }
         }
     } catch (const vk::SystemError& e) {
@@ -265,6 +396,7 @@ void ggml_vk_destroy_buffer(vk_buffer& buf) {
         buf->device->memory_logger->log_deallocation(buf);
     }
 
+    buf->release();
     buf.reset();
 }
 
@@ -434,8 +566,8 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
 static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_context& subctx, vk_buffer& dst, size_t offset, const ggml_tensor * tensor, bool sync_staging = false) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_nc_async(" << tensor << ")");
     GGML_ASSERT(!ggml_is_contiguous(tensor));
-    // Buffer is already mapped
-    if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+    // Host-visible device memory is not necessarily mapped (for example ReBAR).
+    if (dst->ptr != nullptr) {
         std::cerr << "ggml_vulkan: buffer_write_nc_async dst buffer is host_visible. Use synchronous write." << std::endl;
         GGML_ABORT("fatal error");
     }
@@ -603,8 +735,15 @@ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset
 
 void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
-    // Buffer is already mapped
-    if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+    if (dst->ptr == nullptr && width != 0 && height > GGML_VK_HOST_STAGING_CHUNK / width) {
+        const auto * bytes = static_cast<const uint8_t *>(src);
+        for (size_t row = 0; row < height; ++row) {
+            ggml_vk_buffer_write(dst, offset + row * dpitch, bytes + row * spitch, width);
+        }
+        return;
+    }
+    // Host-visible device memory is not necessarily mapped (for example ReBAR).
+    if (dst->ptr != nullptr) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         if (width == spitch && width == dpitch) {
@@ -626,7 +765,17 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
 
 void ggml_vk_buffer_write(vk_buffer& dst, size_t offset, const void * src, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_write(" << size << ")");
-    ggml_vk_buffer_write_2d(dst, offset, src, size, size, size, 1);
+    constexpr size_t chunk_size = 4ull * 1024 * 1024;
+    if (dst->ptr != nullptr || size <= chunk_size) {
+        ggml_vk_buffer_write_2d(dst, offset, src, size, size, size, 1);
+        return;
+    }
+    const auto * bytes = static_cast<const uint8_t *>(src);
+    for (size_t done = 0; done < size;) {
+        const size_t n = std::min(size - done, chunk_size);
+        ggml_vk_buffer_write_2d(dst, offset + done, bytes + done, n, n, n, 1);
+        done += n;
+    }
 }
 
 bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {
@@ -715,12 +864,19 @@ static bool ggml_vk_buffer_host_read_direct(const vk_buffer & buf) {
     // UMA: uncached host-visible memory is write-combined, CPU reads are slow (except Nvidia, based on benchmarks)
     const bool slow_host_read = buf->device->vendor_id != VK_VENDOR_ID_NVIDIA &&
                                 !(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCached);
-    return (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && buf->device->uma && !slow_host_read;
+    return buf->ptr != nullptr && buf->device->uma && !slow_host_read;
 }
 
 void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");
 
+    if (!ggml_vk_buffer_host_read_direct(src) && width != 0 && height > GGML_VK_HOST_STAGING_CHUNK / width) {
+        auto * bytes = static_cast<uint8_t *>(dst);
+        for (size_t row = 0; row < height; ++row) {
+            ggml_vk_buffer_read(src, offset + row * spitch, bytes + row * dpitch, width);
+        }
+        return;
+    }
     if (ggml_vk_buffer_host_read_direct(src)) {
         GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
@@ -754,7 +910,17 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
 
 void ggml_vk_buffer_read(vk_buffer& src, size_t offset, void * dst, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_read(" << src->buffer << ", " << offset << ", " << size << ")");
-    ggml_vk_buffer_read_2d(src, offset, dst, size, size, size, 1);
+    constexpr size_t chunk_size = 4ull * 1024 * 1024;
+    if (ggml_vk_buffer_host_read_direct(src) || size <= chunk_size) {
+        ggml_vk_buffer_read_2d(src, offset, dst, size, size, size, 1);
+        return;
+    }
+    auto * bytes = static_cast<uint8_t *>(dst);
+    for (size_t done = 0; done < size;) {
+        const size_t n = std::min(size - done, chunk_size);
+        ggml_vk_buffer_read_2d(src, offset + done, bytes + done, n, n, n, 1);
+        done += n;
+    }
 }
 
 void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
@@ -777,21 +943,23 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
         ggml_vk_submit_sync(src->device, subctx);
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
-        // Copy device to device
-        ggml_vk_ensure_sync_staging_buffer(src->device, size);
-
-        // Copy to src staging buffer
-        ggml_vk_buffer_copy(src->device->sync_staging, 0, src, src_offset, size);
-        // Copy to dst buffer
-        ggml_vk_buffer_write(dst, dst_offset, src->device->sync_staging->ptr, size);
+        // Keep the host staging allocation bounded when copying across devices.
+        constexpr size_t chunk_size = 4ull * 1024 * 1024;
+        std::scoped_lock guard(src->device->mutex, dst->device->mutex);
+        ggml_vk_ensure_sync_staging_buffer(src->device, std::min(size, chunk_size));
+        for (size_t done = 0; done < size;) {
+            const size_t n = std::min(size - done, chunk_size);
+            ggml_vk_buffer_copy(src->device->sync_staging, 0, src, src_offset + done, n);
+            ggml_vk_buffer_write(dst, dst_offset + done, src->device->sync_staging->ptr, n);
+            done += n;
+        }
     }
 }
 
 void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_memset_async(" << offset << ", " << c << ", " << size << ")");
 
-    if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
-        dst->device->uma) {
+    if (dst->ptr != nullptr && dst->device->uma) {
         deferred_memset((uint8_t*)dst->ptr + offset, c, size, &ctx->memsets);
         return;
     }
@@ -803,8 +971,7 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_memset(" << offset << ", " << c << ", " << size << ")");
 
-    if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
-        dst->device->uma) {
+    if (dst->ptr != nullptr && dst->device->uma) {
         memset((uint8_t*)dst->ptr + offset, c, size);
         return;
     }
@@ -841,7 +1008,8 @@ static size_t ggml_vk_staging_size_n(const vk_device & device, const std::vector
         if (pinned != nullptr) {
             continue;
         }
-        total += r.size;
+        total = r.size >= GGML_VK_HOST_STAGING_CHUNK - total
+            ? GGML_VK_HOST_STAGING_CHUNK : total + r.size;
         max = std::max(max, r.size);
     }
     return std::max(max, std::min(total, (size_t) device->suballocation_block_size));
@@ -925,13 +1093,17 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
         if (r.size == 0) {
             continue;
         }
-        if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+        if (r.buf->ptr != nullptr) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
             memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
             continue;
         }
         GGML_ASSERT(pending.empty() || r.buf->device == pending[0].buf->device);
-        pending.push_back(r);
+        for (size_t done = 0; done < r.size;) {
+            const size_t n = std::min(r.size - done, GGML_VK_HOST_STAGING_CHUNK);
+            pending.push_back({ r.buf, r.offset + done, static_cast<uint8_t *>(r.host) + done, n });
+            done += n;
+        }
     }
 
     if (pending.empty()) {
@@ -970,7 +1142,11 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
             direct.push_back(r);
         } else {
-            pending.push_back(r);
+            for (size_t done = 0; done < r.size;) {
+                const size_t n = std::min(r.size - done, GGML_VK_HOST_STAGING_CHUNK);
+                pending.push_back({ r.buf, r.offset + done, static_cast<uint8_t *>(r.host) + done, n });
+                done += n;
+            }
         }
     }
 

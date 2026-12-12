@@ -54,7 +54,13 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaDeviceSynchronize musaDeviceSynchronize
 #define cudaDeviceGetAttribute musaDeviceGetAttribute
 #define cudaError_t musaError_t
+#define cudaErrorAssert musaErrorAssert
+#define cudaErrorContextIsDestroyed musaErrorContextIsDestroyed
+#define cudaErrorECCUncorrectable musaErrorECCUncorrectable
+#define cudaErrorIllegalAddress musaErrorIllegalAddress
+#define cudaErrorLaunchFailure musaErrorLaunchFailure
 #define cudaErrorMemoryAllocation musaErrorMemoryAllocation
+#define cudaErrorNoDevice musaErrorNoDevice
 #define cudaErrorPeerAccessAlreadyEnabled musaErrorPeerAccessAlreadyEnabled
 #define cudaErrorPeerAccessNotEnabled musaErrorPeerAccessNotEnabled
 #define cudaEventCreateWithFlags musaEventCreateWithFlags
