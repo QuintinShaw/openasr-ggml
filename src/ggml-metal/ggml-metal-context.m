@@ -616,9 +616,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
 
+                bool encoded = true;
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
                     if (res == 0) {
+                        encoded = false;
                         break;
                     }
 
@@ -633,6 +635,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                 ctx->cmd_buf_last = cmd_buf;
+                if (!encoded) {
+                    // Earlier chunks may already be executing. Drain them and
+                    // preserve the encode failure at the synchronous boundary.
+                    return ggml_backend_status_merge(GGML_STATUS_EXECUTION_FAILED, ggml_metal_synchronize(ctx));
+                }
 
                 i0 = i1;
             }

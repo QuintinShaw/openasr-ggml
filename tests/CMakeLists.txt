@@ -212,6 +212,14 @@ if (GGML_RPC AND UNIX)
     set_tests_properties(${TEST_TARGET} PROPERTIES TIMEOUT 30)
 endif()
 
+# Unsupported Metal graphs must fail with a status even when a caller bypasses
+# the scheduler's device capability check.
+if (TARGET ggml-metal AND NOT GGML_BACKEND_DL)
+    add_executable(test-backend-metal-unsupported test-backend-metal-unsupported.c)
+    target_link_libraries(test-backend-metal-unsupported PRIVATE ggml ggml-metal)
+    add_test(NAME test-backend-metal-unsupported COMMAND $<TARGET_FILE:test-backend-metal-unsupported>)
+endif()
+
 # shared backend graph cancellation contract
 set(TEST_TARGET test-backend-cancel)
 add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)

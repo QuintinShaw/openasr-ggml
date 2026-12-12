@@ -11,6 +11,7 @@
 #include "ggml-metal-tuning.h"
 
 #include <cassert>
+#include <cinttypes>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -3747,8 +3748,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const int64_t ne11_attn = has_rows ? kv_rows->ne[0] : ne11;
 
     // the row lists are padded by the KV cache to a multiple of 256, so the pad path never triggers
-    GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0);
-    GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0);
+    if (has_rows && (ne11_attn % OP_FLASH_ATTN_EXT_NCPSG != 0 ||
+                     ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG != 0)) {
+        GGML_LOG_ERROR("%s: KV row count %" PRId64 " is not aligned for the Metal attention kernel\n", __func__, ne11_attn);
+        return 0;
+    }
 
     float scale;
     float max_bias;
@@ -4182,6 +4186,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
 
         const size_t smem = fa_smem(nsg);
+        if (smem > props_dev->max_theadgroup_memory_size) {
+            GGML_LOG_ERROR("%s: flash attention needs %zu bytes of threadgroup memory, device limit is %zu\n",
+                           __func__, smem, props_dev->max_theadgroup_memory_size);
+            return 0;
+        }
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
@@ -4233,8 +4242,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
-
-        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 

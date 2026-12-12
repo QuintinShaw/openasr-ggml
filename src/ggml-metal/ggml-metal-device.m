@@ -2078,6 +2078,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 const struct ggml_tensor * kv_rows = op->src[5];
 
                 if (kv_rows->type != GGML_TYPE_I32 ||
+                    kv_rows->ne[0] % OP_FLASH_ATTN_EXT_NCPSG != 0 ||
+                    kv_rows->ne[0] % OP_FLASH_ATTN_EXT_VEC_NCPSG != 0 ||
                     !ggml_is_contiguous(kv_rows) ||
                     kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||
                     kv_rows->ne[1] != op->src[0]->ne[3] ||
