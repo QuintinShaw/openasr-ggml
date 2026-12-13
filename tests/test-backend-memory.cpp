@@ -1,5 +1,6 @@
 #include "ggml-backend.h"
 #include "../src/ggml-cuda/pci-id.h"
+#include "../src/ggml-hip/pci-id.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
@@ -16,6 +17,18 @@ static_assert(sizeof(ggml_backend_memory_claim_v1) == 96);
 static_assert(sizeof(ggml_backend_memory_quote_v1) == 48);
 static_assert(sizeof(ggml_backend_memory_stats_v1) == 152);
 static_assert(sizeof(ggml_backend_memory_api_v1) == 64);
+
+static void test_hip_pci_vendor_binding() {
+    const uint64_t luid = 0x0102030405060708ULL;
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid, 0x1002, false) == 0x1002);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(0, 0, 0x1002, false) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid ^ (1ULL << 48), 0x1002, false) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid + 1, 0x1002, false) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid, 0x1002, true) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid, 0x10de, false) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid, 0x11002, false) == 0);
+    GGML_ASSERT(ggml_hip_pci_vendor_from_dxgi(luid, luid, 0, false) == 0);
+}
 
 static void test_cuda_pci_vendor_binding() {
     const char * cuda = "0000:0a:00.0";
@@ -135,6 +148,7 @@ static const ggml_backend_memory_api_v1 * cpu_memory_api() {
 int main() {
     test_canonical_pci_bdf_encoding();
     test_cuda_pci_vendor_binding();
+    test_hip_pci_vendor_binding();
     test_request_fingerprint_binds_all_semantics();
 
     const ggml_backend_memory_api_v1 * api = cpu_memory_api();
