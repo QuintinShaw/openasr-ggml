@@ -100,6 +100,7 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
+#include "ggml-cuda/pci-id.h"
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
@@ -394,29 +395,40 @@ static ggml_cuda_device_info ggml_cuda_init() {
     const auto shutdown = reinterpret_cast<decltype(&nvmlShutdown)>(get_symbol("nvmlShutdown"));
     const auto get_device = reinterpret_cast<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>(get_symbol("nvmlDeviceGetHandleByPciBusId_v2"));
     const auto get_brand = reinterpret_cast<decltype(&nvmlDeviceGetBrand)>(get_symbol("nvmlDeviceGetBrand"));
-    const bool nvml_initialized = init && shutdown && get_device && get_brand && init() == NVML_SUCCESS;
+    const auto get_pci = reinterpret_cast<decltype(&nvmlDeviceGetPciInfo_v3)>(get_symbol("nvmlDeviceGetPciInfo_v3"));
+    const bool nvml_initialized = init && shutdown && get_device && (get_brand || get_pci) && init() == NVML_SUCCESS;
 
-    const auto should_use_fp32_acc = [&](const cudaDeviceProp & prop, const int cc) {
-        if (cc == GGML_CUDA_CC_GB10) {
-            return true;
-        }
-        if (!fast_bf16_hardware_available(cc) || !nvml_initialized) {
-            return false;
+    const auto query_nvml = [&](const cudaDeviceProp & prop, ggml_cuda_device_info::cuda_device_info & dev) {
+        dev.prefer_fp32_acc = dev.cc == GGML_CUDA_CC_GB10;
+        if (!nvml_initialized) {
+            return;
         }
 
-        // CUDA and NVML device indices can differ, e.g. with CUDA_VISIBLE_DEVICES.
+        // Keep the existing brand policy independent of PCI evidence. CUDA
+        // and NVML ordinals can differ, e.g. under CUDA_VISIBLE_DEVICES.
         char pci_bus_id[32];
         snprintf(pci_bus_id, sizeof(pci_bus_id), "%04x:%02x:%02x.0",
                  (unsigned int) prop.pciDomainID, (unsigned int) prop.pciBusID, (unsigned int) prop.pciDeviceID);
         nvmlDevice_t device = nullptr;
-        nvmlBrandType_t brand = NVML_BRAND_UNKNOWN;
-        bool prefer_fp32_acc = false;
-        if (get_device(pci_bus_id, &device) == NVML_SUCCESS && get_brand(device, &brand) == NVML_SUCCESS) {
-            prefer_fp32_acc = brand == NVML_BRAND_QUADRO ||
-                              brand == NVML_BRAND_QUADRO_RTX ||
-                              brand == NVML_BRAND_NVIDIA_RTX;
+        if (get_device(pci_bus_id, &device) != NVML_SUCCESS || !device) {
+            return;
         }
-        return prefer_fp32_acc;
+        nvmlBrandType_t brand = NVML_BRAND_UNKNOWN;
+        if (!dev.prefer_fp32_acc && fast_bf16_hardware_available(dev.cc) && get_brand &&
+                get_brand(device, &brand) == NVML_SUCCESS) {
+            dev.prefer_fp32_acc = brand == NVML_BRAND_QUADRO ||
+                                  brand == NVML_BRAND_QUADRO_RTX ||
+                                  brand == NVML_BRAND_NVIDIA_RTX;
+        }
+
+        // Bind to the actual bus ID published by the backend, including the
+        // function. A missing or inconsistent observation stays unknown.
+        nvmlPciInfo_t pci = {};
+        char cuda_bus_id[32] = {};
+        if (get_pci && get_pci(device, &pci) == NVML_SUCCESS && std::memchr(pci.busId, 0, sizeof(pci.busId)) &&
+                cudaDeviceGetPCIBusId(cuda_bus_id, sizeof(cuda_bus_id), dev.physical_device) == cudaSuccess) {
+            dev.pci_vendor_id = ggml_cuda_pci_vendor_from_nvml(cuda_bus_id, pci.busId, pci.pciDeviceId);
+        }
     };
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -492,9 +504,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = 100*prop.major + 10*prop.minor;
         if (info.devices[id].virtual_index == 0) {
-            info.devices[id].prefer_fp32_acc = should_use_fp32_acc(prop, info.devices[id].cc);
+            query_nvml(prop, info.devices[id]);
         } else {
             info.devices[id].prefer_fp32_acc = info.devices[physical_id].prefer_fp32_acc;
+            info.devices[id].pci_vendor_id   = info.devices[physical_id].pci_vendor_id;
         }
         GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
@@ -5991,6 +6004,17 @@ ggml_backend_cuda_graph_lifecycle_get_api_v1(void) {
     return &api;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static uint32_t ggml_backend_cuda_device_pci_vendor_id(ggml_backend_dev_t dev) {
+    if (!dev || !dev->context || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return 0;
+    }
+    const int index = static_cast<ggml_backend_cuda_device_context *>(dev->context)->device;
+    const auto & info = ggml_cuda_info();
+    return index >= 0 && index < info.device_count ? info.devices[index].pci_vendor_id : 0;
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -6016,6 +6040,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, GGML_BACKEND_DEVICE_PCI_VENDOR_ID_PROC) == 0) {
+        return (void *) ggml_backend_cuda_device_pci_vendor_id;
+    }
+#endif
     if (strcmp(name, GGML_BACKEND_MEMORY_API_V1_PROC) == 0) {
         return (void *) ggml_backend_cuda_memory_get_api_v1;
     }
