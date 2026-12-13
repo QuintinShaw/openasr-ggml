@@ -36,6 +36,33 @@ static void test_retry_after_failed_instance_initialization() {
     assert(ggml_backend_reg_dev_count(reg) > 0);
 }
 
+static void test_capture_observation() {
+    ggml_backend_t backend = ggml_backend_vk_init(0);
+    GGML_ASSERT(backend != nullptr);
+    const auto * api = ggml_backend_graph_lifecycle_api_for_backend_v1(backend);
+    GGML_ASSERT(api != nullptr && api->abi_version == GGML_BACKEND_GRAPH_LIFECYCLE_ABI_V1);
+    GGML_ASSERT(api->struct_size >= sizeof(*api) && api->capabilities == 0);
+    ggml_context * ctx = ggml_init({ggml_graph_overhead(), nullptr, true});
+    GGML_ASSERT(ctx != nullptr);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_backend_graph_lifecycle_observation_v1 observed = {};
+    const auto observe = [&](const ggml_cgraph * target) {
+        return ggml_backend_graph_lifecycle_api_observe_v1(api, backend, target, &observed);
+    };
+    GGML_ASSERT(observe(graph) == GGML_STATUS_FAILED);
+    observed.struct_size = sizeof(observed);
+    GGML_ASSERT(observe(nullptr) == GGML_STATUS_FAILED);
+    observed.flags = GGML_BACKEND_GRAPH_LIFECYCLE_CAPTURE_SUPPORTED_V1;
+    observed.last_executable_change = GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_INSTANTIATED_V1;
+    observed.executable_generation = 42;
+    GGML_ASSERT(observe(graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(observed.abi_version == GGML_BACKEND_GRAPH_LIFECYCLE_ABI_V1);
+    GGML_ASSERT(observed.flags == 0 && observed.executable_generation == 0);
+    GGML_ASSERT(observed.last_executable_change == GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_NONE_V1);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--retry-after-failure") == 0) {
         test_retry_after_failed_instance_initialization();
@@ -85,6 +112,7 @@ int main(int argc, char ** argv) {
     for (std::thread & worker : workers) {
         worker.join();
     }
+    test_capture_observation();
 
     return 0;
 }

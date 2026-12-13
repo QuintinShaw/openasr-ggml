@@ -20361,8 +20361,40 @@ static bool ggml_backend_vk_test_has_pending_submission(ggml_backend_t backend) 
 }
 #endif
 
+static enum ggml_status ggml_backend_vk_graph_lifecycle_observe(
+        ggml_backend_t backend,
+        const ggml_cgraph * graph,
+        ggml_backend_graph_lifecycle_observation_v1 * observation) {
+    if (!ggml_backend_is_vk(backend) || backend->context == nullptr || graph == nullptr ||
+        observation == nullptr || observation->struct_size < sizeof(*observation)) {
+        return GGML_STATUS_FAILED;
+    }
+
+    // Vulkan submits command buffers without retaining a captured executable
+    // keyed by ggml_graph_capture_uid. Report that capability explicitly so
+    // a missing callback can never masquerade as a successful observation.
+    observation->abi_version = GGML_BACKEND_GRAPH_LIFECYCLE_ABI_V1;
+    observation->flags = 0;
+    observation->last_executable_change = GGML_BACKEND_GRAPH_EXECUTABLE_CHANGE_NONE_V1;
+    observation->executable_generation = 0;
+    return GGML_STATUS_SUCCESS;
+}
+
+static const ggml_backend_graph_lifecycle_api_v1 * ggml_backend_vk_graph_lifecycle_get_api_v1() {
+    static const ggml_backend_graph_lifecycle_api_v1 api = {
+        sizeof(ggml_backend_graph_lifecycle_api_v1),
+        GGML_BACKEND_GRAPH_LIFECYCLE_ABI_V1,
+        0,
+        ggml_backend_vk_graph_lifecycle_observe,
+    };
+    return &api;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, GGML_BACKEND_GRAPH_LIFECYCLE_API_V1_PROC) == 0) {
+        return (void *) ggml_backend_vk_graph_lifecycle_get_api_v1;
+    }
     if (strcmp(name, GGML_BACKEND_MEMORY_API_V1_PROC) == 0) {
         return (void *) ggml_backend_vk_memory_get_api_v1;
     }
