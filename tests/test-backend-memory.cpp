@@ -1,4 +1,5 @@
 #include "ggml-backend.h"
+#include "../src/ggml-cuda/pci-id.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
@@ -15,6 +16,22 @@ static_assert(sizeof(ggml_backend_memory_claim_v1) == 96);
 static_assert(sizeof(ggml_backend_memory_quote_v1) == 48);
 static_assert(sizeof(ggml_backend_memory_stats_v1) == 152);
 static_assert(sizeof(ggml_backend_memory_api_v1) == 64);
+
+static void test_cuda_pci_vendor_binding() {
+    const char * cuda = "0000:0a:00.0";
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, "00000000:0A:00.0", 0x248710de) == 0x10de);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml("001f:0a:01.2", "0000001F:0A:01.2", 0x123410de) == 0x10de);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, cuda, 0x248710de) == 0x10de);
+    for (const char * wrong : { "00010000:0a:00.0", "0001:0a:00.0", "0000:0b:00.0", "0000:0a:01.0",
+                               "0000:0a:00.1", "0000:0a:00.0-v0", "0000:0a:00", "" }) {
+        GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, wrong, 0x248710de) == 0);
+    }
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(nullptr, cuda, 0x248710de) == 0);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, nullptr, 0x248710de) == 0);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, cuda, 0x12348086) == 0);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, cuda, 0x24870000) == 0);
+    GGML_ASSERT(ggml_cuda_pci_vendor_from_nvml(cuda, cuda, 0x2487ffff) == 0);
+}
 
 static void test_canonical_pci_bdf_encoding() {
     uint8_t encoded[16];
@@ -117,6 +134,7 @@ static const ggml_backend_memory_api_v1 * cpu_memory_api() {
 
 int main() {
     test_canonical_pci_bdf_encoding();
+    test_cuda_pci_vendor_binding();
     test_request_fingerprint_binds_all_semantics();
 
     const ggml_backend_memory_api_v1 * api = cpu_memory_api();
