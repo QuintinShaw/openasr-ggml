@@ -101,7 +101,9 @@
 #include "ggml-backend-dl.h"
 #include <nvml.h>
 #include "ggml-cuda/pci-id.h"
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#elif defined(GGML_USE_HIP) && defined(_WIN32)
+#include "ggml-hip/pci-id.h"
+#endif
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
@@ -477,6 +479,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
 #if defined(GGML_USE_HIP)
         info.devices[id].smpbo = prop.sharedMemPerBlock;
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+        info.devices[id].pci_vendor_id = info.devices[id].virtual_index == 0
+            ? ggml_hip_device_pci_vendor(prop.luid)
+            : info.devices[physical_id].pci_vendor_id;
+#endif
 
         info.devices[id].cc = ggml_cuda_parse_id(prop.gcnArchName);
         if ((info.devices[id].cc & 0xff00) == 0x0) {
@@ -6004,7 +6011,7 @@ ggml_backend_cuda_graph_lifecycle_get_api_v1(void) {
     return &api;
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA) && (!defined(GGML_USE_HIP) || defined(_WIN32))
 static uint32_t ggml_backend_cuda_device_pci_vendor_id(ggml_backend_dev_t dev) {
     if (!dev || !dev->context || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
         return 0;
@@ -6040,7 +6047,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA) && (!defined(GGML_USE_HIP) || defined(_WIN32))
     if (strcmp(name, GGML_BACKEND_DEVICE_PCI_VENDOR_ID_PROC) == 0) {
         return (void *) ggml_backend_cuda_device_pci_vendor_id;
     }
