@@ -47,6 +47,11 @@
 #undef GGML_USE_LLAMAFILE
 #endif
 
+// Keep unvalidated ISA variants on their original kernels.
+#if defined(OPENASR_Q8_0_SGEMM) && (!defined(__linux__) || !defined(__x86_64__) || !defined(__AVX2__) || defined(__AVX512F__) || defined(__AVXVNNI__))
+#undef GGML_USE_LLAMAFILE
+#endif
+
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
 #endif
@@ -1393,6 +1398,7 @@ void ggml_compute_forward_mul_mat(
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
 
+#ifndef OPENASR_Q8_0_SGEMM
     const bool src1_cont = ggml_is_contiguous(src1);
 
     if (!params->use_ref && src1_cont) {
@@ -1414,6 +1420,7 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 UseGgmlGemm1:;
+#endif // !OPENASR_Q8_0_SGEMM
 #endif
 
     if (src1->type != vec_dot_type) {
@@ -1473,7 +1480,12 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
+    bool use_sgemm = !params->use_ref && src1->type != vec_dot_type;
+#ifdef OPENASR_Q8_0_SGEMM
+    use_sgemm = use_sgemm && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
+                vec_dot_type == GGML_TYPE_Q8_0 && ne11 > 1;
+#endif
+    if (use_sgemm) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
