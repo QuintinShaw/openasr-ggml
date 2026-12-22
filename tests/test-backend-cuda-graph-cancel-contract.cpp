@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
+#include "../src/ggml-impl.h"
 #include "ggml.h"
 
 #include <atomic>
@@ -169,9 +170,12 @@ static void test_direct_contract() {
     assert(capability.mechanism == GGML_BACKEND_GRAPH_CANCEL_DISABLED);
     assert(capability.observation_granularity == GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_NONE);
 
-    // Stable graph pointer: direct evaluation, capture, then warmed pure replay.
+    // Ordinary graphs are one-shot. Persistent graphs explicitly opt in.
+    assert(!ggml_graph_capture_allowed(fixture.graph));
     run_direct_success(
         backend, fixture, GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_SUBMISSION_CHECKPOINT);
+    ggml_graph_set_capture_allowed(fixture.graph, true);
+    assert(ggml_graph_capture_allowed(fixture.graph));
     run_direct_success(
         backend, fixture, GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_SUBMISSION_CHECKPOINT);
     const auto replay_duration = run_direct_success(
@@ -200,6 +204,8 @@ static void test_scheduler_contract() {
     ggml_backend_t cpu_backend = ggml_backend_cpu_init();
     assert(cpu_backend != nullptr);
     graph_fixture fixture = make_graph(backend, false);
+    // Each scheduler split inherits the permission when it is built.
+    ggml_graph_set_capture_allowed(fixture.graph, true);
     ggml_backend_t backends[] = {backend, cpu_backend};
     ggml_backend_buffer_type_t buffer_types[] = {
         ggml_backend_get_default_buffer_type(backend),
@@ -220,7 +226,7 @@ static void test_scheduler_contract() {
         assert_output(fixture);
     };
     run_success(GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_SUBMISSION_CHECKPOINT);
-    run_success(GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_SUBMISSION_CHECKPOINT);
+    run_success(GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_GRAPH_COMPLETION);
     run_success(GGML_BACKEND_GRAPH_CANCEL_OBSERVATION_GRAPH_COMPLETION);
 
     reset_input(backend, fixture);
