@@ -81,6 +81,16 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_link_libraries(${GGML_CPU_NAME} PRIVATE ${GGML_OPENMP_TARGET_C} ${GGML_OPENMP_TARGET_CXX})
     endif()
 
+    option(OPENASR_Q8_0_SGEMM "Use only the converted Q8_0 multi-column llamafile path" OFF)
+    if (OPENASR_Q8_0_SGEMM AND GGML_LLAMAFILE)
+        message(FATAL_ERROR "Selective and unrestricted llamafile dispatch are mutually exclusive")
+    endif()
+    if (OPENASR_Q8_0_SGEMM AND GGML_OPENMP_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+            AND GGML_SYSTEM_ARCH STREQUAL "x86" AND GGML_AVX2 AND NOT GGML_NATIVE
+            AND NOT GGML_AVX512 AND NOT GGML_AVX_VNNI)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE OPENASR_Q8_0_SGEMM)
+        set(GGML_LLAMAFILE ON) # local to this CPU variant
+    endif()
     if (GGML_LLAMAFILE)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_LLAMAFILE)
 
