@@ -5,6 +5,7 @@
 #include "../src/ggml-impl.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -255,8 +256,40 @@ static void test_scheduler_contract() {
     ggml_backend_free(backend);
 }
 
+static void test_argmax_ties() {
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    assert(backend != nullptr);
+    // Exercise a warp, multiple warps and multiple iterations of the same lane.
+    for (int width : {2, 129, 1025}) {
+        ggml_context * ctx = ggml_init({1024 * 1024, nullptr, true});
+        assert(ctx != nullptr);
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 2);
+        ggml_tensor * last = ggml_argmax(ctx, input);
+        ggml_tensor * first = ggml_argmax_first(ctx, input);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, last);
+        ggml_build_forward_expand(graph, first);
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        assert(buffer != nullptr);
+        std::vector<float> data(2 * width, -INFINITY);
+        std::fill_n(data.begin(), width, 0.0f);
+        data[0] = data[width - 1] = 5.0f;
+        ggml_backend_tensor_set(input, data.data(), 0, ggml_nbytes(input));
+        assert(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        int32_t indices[2];
+        ggml_backend_tensor_get(last, indices, 0, sizeof(indices));
+        assert(indices[0] == width - 1 && indices[1] == width - 1);
+        ggml_backend_tensor_get(first, indices, 0, sizeof(indices));
+        assert(indices[0] == 0 && indices[1] == -1);
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+    }
+    ggml_backend_free(backend);
+}
+
 int main() {
     assert(ggml_backend_cuda_get_device_count() > 0);
+    test_argmax_ties();
     test_direct_contract();
     test_scheduler_contract();
     return 0;

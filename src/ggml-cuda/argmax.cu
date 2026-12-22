@@ -6,6 +6,13 @@
 #include "common-reduce.cuh"
 #include "sum.cuh"
 
+// Match the CPU's last maximum for ARGMAX, and the first for ARGMAX_FIRST.
+// An empty lane must never win, even when all values are negative infinity.
+template <bool first_max>
+static __device__ __forceinline__ bool argmax_better(float val, int col, float best, int index) {
+    return col >= 0 && (val > best || (val == best && (index < 0 || (first_max ? col < index : col > index))));
+}
+
 template <bool first_max>
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
@@ -20,7 +27,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
         if (first_max && !isfinite(val)) {
             invalid = 1;
         }
-        if (val > maxval || (argmax < 0 && val == maxval)) {
+        if (argmax_better<first_max>(val, col, maxval, argmax)) {
             maxval = val;
             argmax = col;
         }
@@ -33,7 +40,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
         if (first_max) {
             invalid |= ggml_cuda_shfl_xor(invalid, offset, WARP_SIZE);
         }
-        if (val > maxval || (first_max && val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+        if (argmax_better<first_max>(val, col, maxval, argmax)) {
             maxval = val;
             argmax = col;
         }
@@ -74,7 +81,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
                 if (first_max) {
                     invalid |= ggml_cuda_shfl_xor(invalid, offset, WARP_SIZE);
                 }
-                if (val > maxval || (first_max && val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+                if (argmax_better<first_max>(val, col, maxval, argmax)) {
                     maxval = val;
                     argmax = col;
                 }
