@@ -2352,7 +2352,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
 
     size_t graph_bytes = 0;
     const size_t count = (size_t) n_nodes + (size_t) n_tensors;
-    if (n_nodes > INT_MAX || count < n_nodes ||
+    if (n_nodes > std::numeric_limits<int>::max() || count < n_nodes ||
         count > SIZE_MAX / ggml_tensor_overhead() ||
         !ggml_graph_overhead_custom_try(n_nodes, false, &graph_bytes) ||
         count * ggml_tensor_overhead() > SIZE_MAX - graph_bytes) {
