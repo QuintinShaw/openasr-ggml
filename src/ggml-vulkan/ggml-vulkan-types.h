@@ -1022,7 +1022,6 @@ struct vk_device_struct {
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
-    vk_pipeline pipeline_swoosh[2];
 
     // fused UNARY+MUL pipelines: [op][0=fp32,1=fp16,2=bf16][norepeat][op_on_b]
     vk_pipeline pipeline_unary_mul[4][3][2][2];

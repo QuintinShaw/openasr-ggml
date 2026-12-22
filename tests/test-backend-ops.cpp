@@ -12397,6 +12397,9 @@ struct test_swoosh : public test_case {
         : type(type), ne(ne) {}
 
     std::optional<bool> expected_support_for_backend(const char * backend_name) override {
+        if (strncmp(backend_name, "Vulkan", 6) == 0) {
+            return type == GGML_TYPE_F32;
+        }
         if (type == GGML_TYPE_BF16 &&
             (strncmp(backend_name, "CUDA", 4) == 0 || strncmp(backend_name, "ROCm", 4) == 0 ||
              strncmp(backend_name, "MUSA", 4) == 0)) {

@@ -4690,8 +4690,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     CREATE_UNARY(cos)
     CREATE_UNARY(clamp)
     CREATE_UNARY(leaky_relu)
-    ggml_vk_create_pipeline(device, device->pipeline_swoosh[0], "swoosh_f32", swoosh_f32_len, swoosh_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_swoosh[1], "swoosh_f16", swoosh_f16_len, swoosh_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_unary[GGML_UNARY_OP_SWOOSH][0], "swoosh_f32", swoosh_f32_len, swoosh_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
 #undef CREATE_UNARY
 
 #define CREATE_COPY_OP(name)  \
@@ -12053,10 +12052,6 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_UNARY:
-        if (ggml_get_unary_op(dst) == GGML_UNARY_OP_SWOOSH) {
-            if (src0->type != dst->type || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16)) return nullptr;
-            return ctx->device->pipeline_swoosh[dst->type == GGML_TYPE_F16];
-        }
         return ggml_vk_float_pipeline(ctx->device->pipeline_unary[ggml_get_unary_op(dst)], src0, dst);
     case GGML_OP_GLU:
         return ggml_vk_float_pipeline(ctx->device->pipeline_glu[ggml_get_glu_op(dst)], src0, dst);
@@ -14547,22 +14542,13 @@ void ggml_vk_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, vk_op_unary_push_constants_init(src0, dst));
 }
 
-void ggml_vk_xielu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    float * op_params = (float *)dst->op_params;
-    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
-    p.param1 = op_params[1];
-    p.param2 = op_params[2];
-    p.param3 = op_params[3];
-    p.param4 = op_params[4];
-    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, std::move(p));
-}
-
-static void ggml_vk_swoosh(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+static void ggml_vk_unary_with_params(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     const float * op_params = (const float *)dst->op_params;
     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
     p.param1 = op_params[1];
     p.param2 = op_params[2];
     p.param3 = op_params[3];
+    p.param4 = op_params[4];
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, std::move(p));
 }
 
@@ -16127,10 +16113,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_unary(ctx, compute_ctx, src0, node);
             break;
         case GGML_UNARY_OP_SWOOSH:
-            ggml_vk_swoosh(ctx, compute_ctx, src0, node);
-            break;
         case GGML_UNARY_OP_XIELU:
-            ggml_vk_xielu(ctx, compute_ctx, src0, node);
+            ggml_vk_unary_with_params(ctx, compute_ctx, src0, node);
             break;
         default:
             return false;
@@ -19659,8 +19643,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_SWOOSH:
-                    return ggml_vk_is_float_elementwise(op) &&
-                           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+                    // Core requires F32. F16 exceeds the reference error bound on Turing.
+                    return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
                 case GGML_UNARY_OP_EXP:
                 case GGML_UNARY_OP_EXPM1:
                 case GGML_UNARY_OP_ELU:
