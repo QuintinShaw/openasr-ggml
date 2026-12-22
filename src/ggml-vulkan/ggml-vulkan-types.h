@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+
 #include "ggml-vulkan.h"
 
 #include <vulkan/vulkan_core.h>
@@ -108,6 +112,21 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-vulkan-shaders.hpp"
+
+// Provider invariants must be translated at the backend boundary, not abort
+// the host process. This must apply to each split Vulkan translation unit.
+[[noreturn]] static inline void ggml_vk_abort(
+        const char * func, const char * file, int line, const char * format, ...) {
+    char message[256] = {};
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    GGML_LOG_ERROR("Vulkan provider invariant failed in %s at %s:%d: %s\n", func, file, line, message);
+    throw ggml_backend_exception { GGML_STATUS_EXECUTION_FAILED, 0 };
+}
+#undef GGML_ABORT
+#define GGML_ABORT(...) ggml_vk_abort(__func__, __FILE__, __LINE__, __VA_ARGS__)
 
 #if !defined(VK_KHR_shader_bfloat16)
 
@@ -233,8 +252,10 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #ifdef GGML_VULKAN_DEBUG
 #define VK_LOG_DEBUG(msg) std::cerr << msg << std::endl
+#define VK_LOG_DEBUG_CONT(msg) std::cerr << msg
 #else
 #define VK_LOG_DEBUG(msg) ((void) 0)
+#define VK_LOG_DEBUG_CONT(msg) ((void) 0)
 #endif // GGML_VULKAN_DEBUG
 
 #define MAX_PARAMETER_COUNT 12
@@ -334,6 +355,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
     vk_device device;
+    uint32_t allocation_heap_index;
 };
 
 struct vk_command_buffer {
@@ -766,6 +788,10 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
+    std::atomic<bool> poisoned {};
+    std::atomic<int32_t> last_ggml_status { GGML_STATUS_SUCCESS };
+    std::atomic<int64_t> last_native_error {};
+    std::atomic<uint64_t> quarantine_generation {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -996,6 +1022,7 @@ struct vk_device_struct {
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
+    vk_pipeline pipeline_swoosh[2];
 
     // fused UNARY+MUL pipelines: [op][0=fp32,1=fp16,2=bf16][norepeat][op_on_b]
     vk_pipeline pipeline_unary_mul[4][3][2][2];
@@ -1050,6 +1077,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_first_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
@@ -1095,6 +1123,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    vk_pipeline pipeline_lstm_seq_gate_f32;
+    vk_pipeline pipeline_lstm_seq_update_f32;
+    uint32_t lstm_seq_update_workgroup_size = 0;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1142,8 +1173,10 @@ struct vk_device_struct {
     bool disable_stream_k;
     bool force_stream_k;
     bool disable_host_visible_vidmem;
+    bool skip_rebar_map = false;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    uint32_t default_allocation_heap_index = UINT32_MAX;
     bool xe_fa_support {};
     bool disable_narrow_mul_mat;
 
@@ -1179,16 +1212,24 @@ struct vk_buffer_struct {
 
     vk_device device;
 
-    ~vk_buffer_struct() {
-        if (size == 0) {
-            return;
-        }
-        VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
-
-        // bump before destroying, so a thread that sees the buffer gone also sees the new count
+    void release() {
+        if (size == 0) return;
+        VK_LOG_DEBUG("vk_buffer_struct::release(" << buffer << ", " << size << ")");
+        // Invalidate cached tensor views before destroying the buffer.
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
-        device->device.destroyBuffer(buffer);
+        if (buffer) {
+            device->device.destroyBuffer(buffer);
+            buffer = VK_NULL_HANDLE;
+        }
+        if (device_memory) {
+            device->device.freeMemory(device_memory);
+            device_memory = VK_NULL_HANDLE;
+        }
+        size = 0;
+    }
+
+    ~vk_buffer_struct() {
+        ggml_backend_noexcept_void([&]() { release(); });
     }
 };
 
@@ -1379,6 +1420,7 @@ struct ggml_backend_vk_context {
     std::string name;
 
     vk_device device;
+    struct ggml_backend_abort_context abort = {};
 
     // Workaround for drivers moving VRAM contents off the GPU when idle
     std::promise<void> keepalive_stop;
@@ -1389,8 +1431,16 @@ struct ggml_backend_vk_context {
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk::Fence fence, almost_ready_fence;
+    vk_semaphore compute_completion;
     bool submit_pending {};
+    bool compute_submit_pending {};
+    uint64_t compute_pending_completion_value {};
     bool almost_ready_fence_pending {};
+    bool poisoned {};
+    bool memory_quarantined {};
+    enum ggml_status last_ggml_status { GGML_STATUS_SUCCESS };
+    int64_t last_native_error {};
+    uint64_t quarantine_generation {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
     bool do_add_rms_partials_offset_calculation;
@@ -1493,6 +1543,7 @@ struct vk_instance_t {
     std::vector<size_t> device_indices;
     std::vector<bool>   device_supports_membudget;
     std::vector<bool>   device_host_buffer_import;
+    std::once_flag device_init_flags[GGML_VK_MAX_DEVICES];
     vk_device devices[GGML_VK_MAX_DEVICES];
 
     std::vector<vk_host_allocation> host_allocations;

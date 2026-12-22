@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
@@ -141,21 +142,39 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
-[[noreturn]]
-void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
-
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
 
-#define CUDA_CHECK_GEN(err, success, error_fn)                                      \
+enum ggml_status ggml_cuda_status(cudaError_t error);
+#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM)
+enum ggml_status ggml_cuda_driver_status(CUresult error);
+#endif
+
+[[noreturn]]
+void ggml_cuda_error(
+    const char * stmt, const char * func, const char * file, int line,
+    enum ggml_status status, int64_t native_error, const char * msg);
+[[noreturn]]
+void ggml_cuda_abort(
+    const char * func, const char * file, int line, const char * format, ...);
+
+// CUDA/HIP backend code is reached through public C callbacks. Provider
+// invariants and unsupported-shape failures must become typed execution
+// failures at that seam, never a process-wide abort that Rust cannot catch.
+#undef GGML_ABORT
+#define GGML_ABORT(...) ggml_cuda_abort(__func__, __FILE__, __LINE__, __VA_ARGS__)
+
+#define CUDA_CHECK_GEN(err, success, error_fn, status_expr)                         \
      do {                                                                           \
         auto err_ = (err);                                                          \
         if (err_ != (success)) {                                                    \
-            ggml_cuda_error(#err, __func__, __FILE__, __LINE__, error_fn(err_));    \
+            ggml_cuda_error(                                                        \
+                #err, __func__, __FILE__, __LINE__, (status_expr),                  \
+                (int64_t) err_, error_fn(err_));                                    \
         }                                                                           \
     } while (0)
 
-#define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
+#define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString, ggml_cuda_status(err_))
 
 #if !defined(GGML_USE_HIP)
 #    define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes)                                                       \

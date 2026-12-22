@@ -1,5 +1,7 @@
 #include "utils.h"
 
+#include "ggml-backend-impl.h"
+
 #include "device/npu_config.h"
 #include "device/npu_quant_policy.h"
 #include "ggml-impl.h"
@@ -649,7 +651,10 @@ ov::Tensor make_contiguous_split_input_tensor(const struct ggml_tensor * ggml_te
     const size_t source_offset = ggml_tensor->view_src != nullptr ? ggml_tensor->view_offs : 0;
 
     std::vector<uint8_t> source_data(ggml_nbytes(source_tensor));
-    ggml_backend_tensor_get(source_tensor, source_data.data(), 0, source_data.size());
+    const enum ggml_status status = ggml_backend_tensor_get(source_tensor, source_data.data(), 0, source_data.size());
+    if (status != GGML_STATUS_SUCCESS) {
+        throw ggml_backend_exception { status, 0 };
+    }
 
     ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
     auto * dst = static_cast<uint8_t *>(input_tensor.data());
@@ -1984,7 +1989,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             OPENVINO_ASSERT(updated.get_element_type() == GgmlOvDecoder::get_ov_type(bank) &&
                                 updated.get_shape() == GgmlOvDecoder::get_shape(bank),
                             "Invalid replay cache writeback for ", name);
-            ggml_backend_tensor_set(bank, updated.data(), 0, ggml_nbytes(bank));
+            const enum ggml_status status = ggml_backend_tensor_set(bank, updated.data(), 0, ggml_nbytes(bank));
+            if (status != GGML_STATUS_SUCCESS) {
+                throw ggml_backend_exception { status, 0 };
+            }
         }
         infer_end_time = ggml_time_us();
         for (const auto & out : staged_outputs) {
@@ -3306,6 +3314,8 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         cgraph = get_compute_graph(cgraph, *r_ctx, !is_static && !r_ctx->stateful);
 
         return is_static ? ov_graph_compute_static(cgraph, r_ctx) : ov_graph_compute_dynamic(cgraph, r_ctx);
+    } catch (const ggml_backend_exception & e) {
+        return e.status;
     } catch (const ov::Exception & e) {
         GGML_LOG_ERROR("GGML OpenVINO backend ov::Exception: %s\n", e.what());
         // A plugin reports a property it rejects as a failed internal check that does not name the property

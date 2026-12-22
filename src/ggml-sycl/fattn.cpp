@@ -28,7 +28,7 @@
         const bool type_V_okay = V->type == (type_V) || (V->type == GGML_TYPE_F32 && (type_V) == GGML_TYPE_F16); \
         if (Q->ne[0] == (D) && type_K_okay && type_V_okay) {                                                     \
             ggml_sycl_flash_attn_ext_vec_case<D, type_K, type_V>(ctx, dst);                                      \
-            return;                                                                                              \
+            return true;                                                                                         \
         }                                                                                                        \
     }                                                                    \
 
@@ -38,8 +38,25 @@
     FATTN_VEC_CASE(256, type_K, type_V)       \
     FATTN_VEC_CASE(512, type_K, type_V)       \
 
-static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+// Keep vector-kernel eligibility and dispatch aligned with the explicit
+// template instantiations in FATTN_VEC_CASES_ALL_D.
+static bool ggml_sycl_fattn_vec_head_dim_supported(int64_t head_dim) {
+    switch (head_dim) {
+        case 64:
+        case 128:
+        case 256:
+        case 512:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_tensor * Q = dst->src[0];
+    if (!ggml_sycl_fattn_vec_head_dim_supported(Q->ne[0])) {
+        return false;
+    }
     ggml_tensor * K = dst->src[1];
     ggml_tensor * V = dst->src[2];
 
@@ -91,7 +108,9 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
 #endif // GGML_SYCL_FA_ALL_QUANTS
 
-    GGML_ABORT("Not match KV type in vec");
+    // A direct caller can bypass supports_op. Let graph dispatch convert this
+    // unsupported specialization to its typed execution failure.
+    return false;
 }
 
 // Best FlashAttention kernel for a specific GPU:
@@ -279,7 +298,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.
     // BF16 is excluded: the VEC kernel has no BF16 template (it needs GGML_SYCL_FA_ALL_QUANTS for non-F16/Q4_0/Q8_0).
     const bool has_bf16 = (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
-    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0
+    const bool can_use_vector_kernel = ggml_sycl_fattn_vec_head_dim_supported(Q->ne[0]) && K->ne[1] % FATTN_KQ_STRIDE == 0
         && !has_bf16;
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
@@ -318,7 +337,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+bool ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
     ggml_tensor * Q = dst->src[0];
@@ -339,7 +358,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
-        return;
+        return true;
     }
 
     // n_kv watchdog: log when n_kv differs from the last FA call with
@@ -377,7 +396,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
     switch (fk) {
         case BEST_FATTN_KERNEL_NONE:
-            GGML_ABORT("Not support Flash-Attention");
+            return false;
         case BEST_FATTN_KERNEL_ONEDNN:
             // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
             // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
@@ -389,7 +408,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             ggml_sycl_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            ggml_sycl_flash_attn_ext_vec(ctx, dst);
+            if (!ggml_sycl_flash_attn_ext_vec(ctx, dst)) return false;
             break;
         case BEST_FATTN_KERNEL_DPAS:
             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
@@ -397,6 +416,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MKL:
             ggml_sycl_flash_attn_ext_mkl(ctx, dst);
             break;
+        default:
+            return false;
     }
 
     // --- Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1) ---
@@ -443,6 +464,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         }
     }
 
+    return true;
 }
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

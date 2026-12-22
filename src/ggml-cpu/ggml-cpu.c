@@ -47,6 +47,11 @@
 #undef GGML_USE_LLAMAFILE
 #endif
 
+// Keep unvalidated ISA variants on their original kernels.
+#if defined(OPENASR_Q8_0_SGEMM) && (!defined(__linux__) || !defined(__x86_64__) || !defined(__AVX2__) || defined(__AVX512F__) || defined(__AVXVNNI__))
+#undef GGML_USE_LLAMAFILE
+#endif
+
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
 #endif
@@ -1415,6 +1420,7 @@ void ggml_compute_forward_mul_mat(
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
 
+#ifndef OPENASR_Q8_0_SGEMM
     const bool src1_cont = ggml_is_contiguous(src1);
 
     if (!params->use_ref && src1_cont) {
@@ -1436,6 +1442,7 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 UseGgmlGemm1:;
+#endif // !OPENASR_Q8_0_SGEMM
 #endif
 
     if (src1->type != vec_dot_type) {
@@ -1495,7 +1502,12 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
+    bool use_sgemm = !params->use_ref && src1->type != vec_dot_type;
+#ifdef OPENASR_Q8_0_SGEMM
+    use_sgemm = use_sgemm && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
+                vec_dot_type == GGML_TYPE_Q8_0 && ne11 > 1;
+#endif
+    if (use_sgemm) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2017,6 +2029,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_argmax(params, tensor);
             } break;
+        case GGML_OP_ARGMAX_FIRST:
+            {
+                ggml_compute_forward_argmax_first(params, tensor);
+            } break;
         case GGML_OP_COUNT_EQUAL:
             {
                 ggml_compute_forward_count_equal(params, tensor);
@@ -2225,6 +2241,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
+        case GGML_OP_FLASH_ATTN_REL_POS:
+            {
+                ggml_compute_forward_flash_attn_rel_pos(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_BACK:
             {
                 int32_t t = ggml_get_op_params_i32(tensor, 0);
@@ -2239,6 +2259,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_SSM_SCAN:
             {
                 ggml_compute_forward_ssm_scan(params, tensor);
+            } break;
+        case GGML_OP_LSTM_SEQ:
+            {
+                ggml_compute_forward_lstm_seq(params, tensor);
             } break;
         case GGML_OP_WIN_PART:
             {
@@ -2480,6 +2504,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = 1;
             } break;
+        case GGML_OP_ARGMAX_FIRST:
+            {
+                n_tasks = n_threads;
+            } break;
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
@@ -2525,6 +2553,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_GELU_QUICK:
                 case GGML_UNARY_OP_SILU:
                 case GGML_UNARY_OP_XIELU:
+                case GGML_UNARY_OP_SWOOSH:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -2623,12 +2652,17 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_REL_POS:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_LSTM_SEQ:
+            {
+                n_tasks = MIN(n_threads, (int) MIN(node->src[0]->ne[2], (int64_t) n_threads));
             } break;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
@@ -3197,6 +3231,12 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
+                    } break;
+                case GGML_OP_FLASH_ATTN_REL_POS:
+                    {
+                        // Per-thread VKQ accumulator (DV) + cache-line pad.
+                        const int64_t DV = node->src[4]->ne[0];
+                        cur += sizeof(float) * (DV + CACHE_LINE_SIZE_F32) * n_tasks;
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

@@ -8,6 +8,8 @@
 
 #include <cassert>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -19,12 +21,37 @@ struct ggml_metal_device_deleter {
 
 typedef std::unique_ptr<ggml_metal_device, ggml_metal_device_deleter> ggml_metal_device_ptr;
 
+struct ggml_metal_device_cache {
+    std::mutex mutex;
+    std::map<std::pair<int, int>, ggml_metal_device_ptr> devices;
+};
+
+static ggml_metal_device_cache & ggml_metal_device_cache_get(void) {
+    static ggml_metal_device_cache cache;
+    return cache;
+}
+
 ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
-    static std::vector<ggml_metal_device_ptr> devs;
+    if (device < 0 || n_devices <= 0 || device >= n_devices) return nullptr;
 
-    devs.emplace_back(ggml_metal_device_init(device, n_devices));
+    ggml_metal_device_cache & cache = ggml_metal_device_cache_get();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    ggml_metal_device_ptr & entry = cache.devices[{device, n_devices}];
+    if (!entry) {
+        entry.reset(ggml_metal_device_init(device, n_devices));
+    }
+    return entry.get();
+}
 
-    return devs.back().get();
+size_t openasr_ggml_metal_cached_device_count(void) {
+    ggml_metal_device_cache & cache = ggml_metal_device_cache_get();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    size_t count = 0;
+    for (const auto & device : cache.devices) {
+        count += device.second != nullptr;
+    }
+
+    return count;
 }
 
 struct ggml_metal_pipelines {
@@ -283,6 +310,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
                 case GGML_UNARY_OP_ROUND:       op_num = OP_UNARY_NUM_ROUND;       break;
                 case GGML_UNARY_OP_TRUNC:       op_num = OP_UNARY_NUM_TRUNC;       break;
                 case GGML_UNARY_OP_XIELU:       op_num = OP_UNARY_NUM_XIELU;       break;
+                case GGML_UNARY_OP_SWOOSH:      op_num = OP_UNARY_NUM_SWOOSH;      break;
                 default: GGML_ABORT("fatal error");
             } break;
         default: GGML_ABORT("fatal error");
@@ -2025,13 +2053,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
     const char * type = ggml_type_name(kv_type);
+    const bool precise_q8 = kv_type == GGML_TYPE_Q8_0 && ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32;
 
     // do bounds checks for the mask?
     const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
 
-    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
+    snprintf(base, 256, "kernel_%s_%s%s_dk%d_dv%d",
             "flash_attn_ext",
             type,
+            precise_q8 ? "_f32" : "",
             dk,
             dv);
 

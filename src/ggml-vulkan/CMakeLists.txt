@@ -54,6 +54,10 @@ set_target_properties(ggml-vulkan PROPERTIES
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+if (GGML_BUILD_TESTS)
+    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_TESTS)
+endif()
+
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
     # the result-checking path computes a CPU reference graph via
@@ -112,7 +116,8 @@ endif()
 ExternalProject_Add(
     vulkan-shaders-gen
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders
-    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen
+    # Keep MSVC object paths short in nested Cargo builds.
+    BINARY_DIR ${CMAKE_BINARY_DIR}/vk-gen
     CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/$<CONFIG>
                -DCMAKE_INSTALL_BINDIR=.
                -DCMAKE_BUILD_TYPE=$<CONFIG>

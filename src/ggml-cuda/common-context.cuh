@@ -29,10 +29,14 @@
     }
 #endif // CUDART_VERSION >= 12000
 
-#define CUBLAS_CHECK(err) CUDA_CHECK_GEN(err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str)
+#define CUBLAS_CHECK(err) CUDA_CHECK_GEN(                                            \
+    err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str,                                \
+    err_ == CUBLAS_STATUS_ALLOC_FAILED ? GGML_STATUS_ALLOC_FAILED                    \
+                                       : GGML_STATUS_EXECUTION_FAILED)
 
 #ifdef GGML_USE_NCCL
-#define NCCL_CHECK(err) CUDA_CHECK_GEN(err, ncclSuccess, ncclGetErrorString)
+#define NCCL_CHECK(err) CUDA_CHECK_GEN(                                              \
+    err, ncclSuccess, ncclGetErrorString, GGML_STATUS_EXECUTION_FAILED)
 #endif // GGML_USE_NCCL
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM)
@@ -41,7 +45,8 @@ static const char * cu_get_error_str(CUresult err) {
     cuGetErrorString(err, &err_str);
     return err_str;
 }
-#define CU_CHECK(err) CUDA_CHECK_GEN(err, CUDA_SUCCESS, cu_get_error_str)
+#define CU_CHECK(err) CUDA_CHECK_GEN(                                                \
+    err, CUDA_SUCCESS, cu_get_error_str, ggml_cuda_driver_status(err_))
 #endif
 
 // Checks whether the tensor's base data pointer and higher-dimensional strides are byte-aligned to `alignment` bytes.
@@ -75,6 +80,9 @@ struct ggml_cuda_device_info {
         int     warp_size;                      // Number of threads in a dispatch
         bool    supports_cooperative_launch;    // whether cooperative launch is supported
         bool    prefer_fp32_acc;                // prefer BF16 inputs with FP32 accumulation for quantized cuBLAS
+#if !defined(GGML_USE_MUSA) && (!defined(GGML_USE_HIP) || defined(_WIN32))
+        uint32_t pci_vendor_id;                 // vendor reported for this physical PCI address, or zero if unknown
+#endif
         int     physical_device;                // backing physical CUDA device for this (virtual) device
         int     physical_share_count;           // number of (virtual) devices sharing this device's physical GPU
         int     virtual_index;                  // index of this (virtual) device among those sharing its physical GPU
@@ -94,6 +102,11 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual size_t committed_size() const = 0;
+    virtual size_t used_size() const = 0;
+    virtual size_t cached_size() const = 0;
+    virtual enum ggml_status trim() = 0;
+    virtual enum ggml_status release() = 0;
 };
 
 template<typename T>
@@ -113,7 +126,7 @@ struct ggml_cuda_pool_alloc {
 
     ~ggml_cuda_pool_alloc() {
         if (ptr != nullptr) {
-            pool->free(ptr, actual_size);
+            ggml_backend_noexcept_void([&]() { pool->free(ptr, actual_size); });
         }
     }
 
@@ -157,9 +170,6 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// defined in internal-ops.cuh
-struct ggml_cuda_internal_async;
-
 // [TAG_CONVERT_SCRATCH]
 // A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
@@ -181,6 +191,12 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 
 struct ggml_backend_cuda_context {
     int device;
+    enum ggml_status terminal_status = GGML_STATUS_SUCCESS;
+    enum ggml_status last_ggml_status = GGML_STATUS_SUCCESS;
+    int64_t last_native_error = 0;
+    bool memory_quarantined = false;
+    uint64_t quarantine_generation = 0;
+    struct ggml_backend_abort_context abort = {};
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
@@ -200,9 +216,9 @@ struct ggml_backend_cuda_context {
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+        convert_written.push_back(scratch);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
-        convert_written.push_back(scratch);
     }
 
     // at the end of graph_compute: the rows are not valid outside the call that wrote them
@@ -214,15 +230,17 @@ struct ggml_backend_cuda_context {
     }
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from ggml_graph_capture_uid to the native captured graph. Views share
+    // the owner's uid; scheduler splits mint a new uid after detaching view_src.
+    // Keying by uid keeps identity across ggml arena reuse of the cgraph object.
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
-    int64_t next_graph_eviction_time = 0;
-    int64_t last_graph_use_time = 0;
+    int64_t last_graph_eviction_sweep = 0;
+    uint64_t last_cuda_graph_executable_generation = 0;
 
-    // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(uint64_t capture_uid);
+    const ggml_cuda_graph * find_cuda_graph(uint64_t capture_uid) const;
+    bool record_cuda_graph_executable_change(ggml_cuda_graph * graph, uint32_t change);
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -235,8 +253,8 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
-    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    void release();
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

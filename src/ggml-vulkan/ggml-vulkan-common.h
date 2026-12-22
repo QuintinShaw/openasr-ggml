@@ -5,6 +5,8 @@ inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
     return os << static_cast<VkBuffer>(buffer);
 }
 
+constexpr size_t GGML_VK_HOST_STAGING_CHUNK = 4ull * 1024 * 1024;
+
 // shared globals
 extern ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface;
 extern bool vk_memory_logger_enabled;
@@ -43,7 +45,12 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 
 // buffers
 vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0));
-vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size);
+std::vector<uint32_t> ggml_vk_find_memory_properties(
+    const vk::PhysicalDeviceMemoryProperties * mem_props, const vk::MemoryRequirements * mem_req,
+    vk::MemoryPropertyFlags flags, uint32_t allocation_heap_index = UINT32_MAX,
+    vk::MemoryPropertyFlags exclude_flags = {});
+uint32_t ggml_vk_select_default_allocation_heap(const vk_device & device);
+vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, uint32_t allocation_heap_index = UINT32_MAX);
 void ggml_vk_destroy_buffer(vk_buffer& buf);
 void * ggml_vk_host_malloc(size_t size);
 void ggml_vk_host_free(void * ptr);
@@ -72,7 +79,7 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
 // pipelines
 size_t vk_tensor_offset(const ggml_tensor * tensor);
 uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
-void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx);
+enum ggml_status ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx);
 void ggml_pipeline_request_descriptor_sets(ggml_backend_vk_context *ctx, vk_pipeline& pipeline, uint32_t n);
 void ggml_pipeline_allocate_descriptor_sets(ggml_backend_vk_context * ctx);
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence);
@@ -216,8 +223,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit);
 void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready);
 void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx);
-void ggml_vk_cleanup(ggml_backend_vk_context * ctx);
-void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
+enum ggml_status ggml_vk_cleanup(ggml_backend_vk_context * ctx) noexcept;
+enum ggml_status ggml_vk_synchronize(ggml_backend_vk_context * ctx);
 bool ggml_vk_is_empty(ggml_tensor * node);
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops);
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, int num_extra);
@@ -355,4 +362,3 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
     }
 }
-

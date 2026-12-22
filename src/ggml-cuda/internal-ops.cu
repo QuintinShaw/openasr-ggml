@@ -57,10 +57,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
-#define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops
 #define CUDA_CACHE_MAX_SMEM (32*1024)
-
-static_assert(CUDA_CACHE_FILL_STREAMS + 1 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
 struct cache_state {
     int32_t     * map;      // [n_expert, n_layer], NULL for book
@@ -489,59 +486,16 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
 }
 
-static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    const char * a0 = (const char *) a->data;
-    const char * b0 = (const char *) b->data;
-    return a->buffer == b->buffer && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
-}
-
-// stream dst waits for the work that stream src got so far
-static void cache_stream_wait(ggml_cuda_internal_async & as, cudaStream_t dst, cudaStream_t src) {
-    if (as.event == nullptr) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&as.event, cudaEventDisableTiming));
-    }
-    CUDA_CHECK(cudaEventRecord(as.event, src));
-    CUDA_CHECK(cudaStreamWaitEvent(dst, as.event, 0));
-}
-
-static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i) {
-    if (as.streams[i] == nullptr) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&as.streams[i], cudaStreamNonBlocking));
-    }
-    return as.streams[i];
-}
-
-static void cache_join_fills(ggml_backend_cuda_context & ctx) {
-    ggml_cuda_internal_async & as = *ctx.internal_async;
-    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
-    }
-    as.fills.clear();
-}
-
-// the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
-// the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
+// Keep fill and book on the submitting stream. A failed or cancelled graph can
+// release its tensors before a later node would join a separate cache stream.
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_internal_async & as = *ctx.internal_async;
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
-    // a copy to the rows of an open copy runs after it
-    for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open->src[1], rows)) {
-            cache_join_fills(ctx);
-            break;
-        }
-    }
-
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
-
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
@@ -555,100 +509,15 @@ static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
 }
 
-// on a side stream until a node takes a tensor of the state that it updates
 static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_internal_async & as = *ctx.internal_async;
     const int32_t il = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
 
     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
 
-    cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
-    as.books.push_back(dst);
-
-    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
 }
-
-static bool cache_is_fill(const ggml_tensor * node) {
-    const char * id = ggml_internal_op_id(node);
-    return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
-}
-
-// true if the node takes the result of an open copy, also through views
-// a copy that takes it only passes the list on
-static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
-    if (cache_is_fill(node)) {
-        return false;
-    }
-    for (int j = 0; j < GGML_MAX_SRC; ++j) {
-        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
-            if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-
-ggml_cuda_internal_async::~ggml_cuda_internal_async() {
-    if (event != nullptr) {
-        CUDA_CHECK(cudaEventDestroy(event));
-    }
-    for (cudaStream_t stream : streams) {
-        if (stream != nullptr) {
-            CUDA_CHECK(cudaStreamDestroy(stream));
-        }
-    }
-}
-
-bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
-    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty();
-}
-
-void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
-#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    ggml_cuda_internal_async & as = *ctx.internal_async;
-
-    // a node that takes or updates a tensor of the state of an open book kernel
-    bool join = node == nullptr;
-    for (size_t i = 0; i < as.books.size() && !join; ++i) {
-        const ggml_tensor * book = as.books[i];
-        const ggml_tensor * states[] = { book, book->src[2], book->src[3], book->src[4] };
-        for (const ggml_tensor * state : states) {
-            join = join || cache_overlap(node, state);
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                join = join || (node->src[j] != nullptr && cache_overlap(node->src[j], state));
-            }
-        }
-    }
-    if (join && !as.books.empty()) {
-        cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_FILL_STREAMS]);
-        as.books.clear();
-    }
-
-    // a node that takes the result of an open copy, or writes to the list that an open copy reads
-    join = node == nullptr || cache_reads_fill(as, node);
-    for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
-        join = cache_overlap(node, as.fills[i]);
-    }
-    if (join && !as.fills.empty()) {
-        cache_join_fills(ctx);
-    }
-#else
-    GGML_UNUSED_VARS(ctx, node);
-#endif
-}
-
-bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
-#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    return cache_reads_fill(*ctx.internal_async, node);
-#else
-    GGML_UNUSED_VARS(ctx, node);
-    return false;
-#endif
-}
 
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {

@@ -14,6 +14,13 @@
 #define N_MM_SIMD_GROUP_X 2
 #define N_MM_SIMD_GROUP_Y 2
 
+// Reserved buffer slots used only by the cooperative-cancellation gate
+// pipeline. Keep these below Metal's 31-buffer limit and above every normal
+// GGML kernel binding.
+#define GGML_METAL_CANCEL_ABORT_BUFFER_INDEX    28
+#define GGML_METAL_CANCEL_DESIRED_BUFFER_INDEX  29
+#define GGML_METAL_CANCEL_INDIRECT_BUFFER_INDEX 30
+
 #define N_ARGMAX_NPART_MAX 256
 #define N_SHORT_ROW_NCOLS 8
 #define N_ARGMAX_CHUNK 4096
@@ -187,6 +194,7 @@
 #define OP_UNARY_NUM_ROUND       119
 #define OP_UNARY_NUM_TRUNC       120
 #define OP_UNARY_NUM_XIELU       121
+#define OP_UNARY_NUM_SWOOSH      122
 
 #define OP_SUM_ROWS_NUM_SUM_ROWS 10
 #define OP_SUM_ROWS_NUM_MEAN     11
