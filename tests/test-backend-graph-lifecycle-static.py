@@ -77,6 +77,22 @@ class BackendGraphLifecycleStaticContract(unittest.TestCase):
         self.assertIn("instantiate_status == cudaSuccess", updater)
         self.assertIn("stat == cudaSuccess", updater)
 
+    def test_recapture_does_not_publish_replay_before_submission(self) -> None:
+        dispatch = self.cuda[
+            self.cuda.index("static enum ggml_status ggml_backend_cuda_graph_compute(") :
+            self.cuda.index("return ggml_cuda_graph_evaluate_and_capture(")
+        ]
+        snapshot = self.cuda.index("static bool ggml_cuda_graph_update_required")
+        invalidate = self.cuda.index("graph->warmup_complete = false", snapshot)
+        self.assertLess(invalidate, self.cuda.index("graph->node_props.resize", snapshot))
+        self.assertLess(invalidate, self.cuda.index("graph->node_props[i] = prop", snapshot))
+        self.assertNotIn("graph->warmup_complete = true", dispatch)
+        self.assertIn("graph->warmup_complete && graph->hip_eager_gemm_nodes", dispatch)
+        launch = self.cuda.index("cudaError_t launch_status = cudaGraphLaunch(graph->instance")
+        failure = self.cuda.index("return ggml_cuda_status(launch_status)", launch)
+        published = self.cuda.index("graph->warmup_complete = graph->property_baseline", launch)
+        self.assertLess(failure, published)
+
     def test_capture_identity_is_the_owned_cgraph(self) -> None:
         self.assertIn("ggml_graph_capture_source", self.ggml_h)
         self.assertIn("ggml_graph_capture_uid", self.ggml_h)

@@ -3122,6 +3122,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     // The map is keyed by capture uid, so uid equality is not a property
     // match. The first fill is the baseline for this identity, not a change.
     // Later topology/data-pointer drift is a real change and resets capture.
+    // A later scratch lookup can fail after earlier entries have changed.
+    // Never let a partial snapshot validate an existing executable on retry.
+    graph->warmup_complete = false;
+    graph->hip_eager_gemm_nodes = false;
     bool changed = false;
     if ((int) graph->node_props.size() != cgraph->n_nodes) {
         changed = graph->property_baseline;
@@ -3716,21 +3720,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     cuda_graph_update_required = true;
                 }
             } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    graph->hip_eager_gemm_nodes = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                    }
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instance == nullptr;
-                    if (cuda_graph_update_required) {
-                        graph->warmup_complete = false;
-                    }
-                }
+                // Only an unchanged, previously submitted graph can get here.
+                use_cuda_graph = true;
             }
         }
     }
