@@ -4,6 +4,7 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-context-impl.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -1004,24 +1005,6 @@ struct ggml_object {
 static const size_t GGML_OBJECT_SIZE = sizeof(struct ggml_object);
 
 //
-// ggml context
-//
-
-struct ggml_context {
-    size_t mem_size;
-    void * mem_buffer;
-    bool   mem_buffer_owned;
-    bool   no_alloc;
-
-    int    n_objects;
-
-    struct ggml_object * objects_begin;
-    struct ggml_object * objects_end;
-
-    enum ggml_type compute_type;
-};
-
-//
 // data types
 //
 
@@ -1683,7 +1666,17 @@ static void ggml_init_once(void) {
     ggml_critical_section_end();
 }
 
+bool ggml_context_allocation_requirements_v1(
+        struct ggml_init_params params,
+        struct ggml_context_allocation_requirements_v1 * requirements) {
+    return ggml_context_requirements_impl(params, requirements);
+}
+
 struct ggml_context * ggml_try_init(struct ggml_init_params params) {
+    struct ggml_context_allocation_requirements_v1 requirements = { .struct_size = sizeof(requirements) };
+    if (!ggml_context_allocation_requirements_v1(params, &requirements)) {
+        return NULL;
+    }
     ggml_init_once();
 
     struct ggml_context * ctx = malloc(sizeof(struct ggml_context));
@@ -1691,18 +1684,7 @@ struct ggml_context * ggml_try_init(struct ggml_init_params params) {
         return NULL;
     }
 
-    // allow to call ggml_init with 0 size
-    if (params.mem_size == 0) {
-        params.mem_size = GGML_MEM_ALIGN;
-    }
-
-    if (!params.mem_buffer && params.mem_size > SIZE_MAX - (GGML_MEM_ALIGN - 1)) {
-        free(ctx);
-        return NULL;
-    }
-    const size_t mem_size = params.mem_buffer
-        ? params.mem_size
-        : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+    const size_t mem_size = requirements.aligned_buffer_size;
     void * mem_buffer = params.mem_buffer
         ? params.mem_buffer
         : ggml_aligned_malloc(mem_size);

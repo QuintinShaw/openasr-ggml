@@ -1707,7 +1707,15 @@ ggml_backend_dev_t ggml_backend_reg_dev_get(ggml_backend_reg_t reg, size_t index
         [&]() { return reg->iface.get_device(reg, index); }, NULL);
 }
 
+static bool ggml_backend_cpu_buffer_failure_atomic_v1(void) {
+    return true;
+}
+
 void * ggml_backend_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (name != NULL && strcmp(name, GGML_BACKEND_CPU_BUFFER_FAILURE_ATOMIC_V1_PROC) == 0) {
+        // Never dispatch this capability through a plugin, even by accident.
+        return reg == NULL ? (void *) ggml_backend_cpu_buffer_failure_atomic_v1 : NULL;
+    }
     if (reg == NULL || name == NULL || !reg->iface.get_proc_address) {
         return NULL;
     }
@@ -4807,7 +4815,11 @@ static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_back
         return NULL;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+    if (buffer == nullptr) {
+        ggml_aligned_free(data, size);
+    }
+    return buffer;
 }
 
 static size_t ggml_backend_cpu_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {

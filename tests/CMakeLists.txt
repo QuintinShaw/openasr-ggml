@@ -262,6 +262,53 @@ if (GGML_BACKEND_DL AND NOT OPENASR_VERIFIED_BACKEND_LOADING_ONLY AND TARGET ggm
         $<TARGET_FILE:test-backend-old-abi-plugin> $<TARGET_FILE:ggml-cpu>)
 endif()
 
+# Exact native context allocation requirements and overflow contract.
+add_executable(test-context-allocation-requirements test-context-allocation-requirements.c)
+target_include_directories(test-context-allocation-requirements PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test-context-allocation-requirements PRIVATE ggml)
+add_test(NAME test-context-allocation-requirements COMMAND $<TARGET_FILE:test-context-allocation-requirements>)
+
+# Exact CPU backend and disposable-threadpool allocation requirements.
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test-cpu-allocation-requirements test-cpu-allocation-requirements.c)
+    target_link_libraries(test-cpu-allocation-requirements PRIVATE ggml ggml-cpu)
+    add_test(NAME test-cpu-allocation-requirements COMMAND $<TARGET_FILE:test-cpu-allocation-requirements>)
+    # Interpose only in test objects; never change the library under test or
+    # add allocator hooks to the production ABI. Static archives supply the
+    # remaining translation units. The test exercises the pthread path.
+    if (UNIX AND NOT BUILD_SHARED_LIBS AND NOT GGML_OPENMP AND GGML_CPU_REPACK AND NOT GGML_CPU_HBM)
+        foreach(pair IN ITEMS "ggml-base;ggml.c" "ggml-cpu;ggml-cpu/ggml-cpu.c" "ggml-cpu;ggml-cpu/ggml-cpu.cpp")
+            list(GET pair 0 lib)
+            list(GET pair 1 unit)
+            get_filename_component(name "${unit}" NAME)
+            set(obj "allocation-test-${name}")
+            add_library(${obj} OBJECT ../src/${unit})
+            target_include_directories(${obj} PRIVATE $<TARGET_PROPERTY:${lib},INCLUDE_DIRECTORIES>)
+            target_compile_definitions(${obj} PRIVATE $<TARGET_PROPERTY:${lib},COMPILE_DEFINITIONS>)
+            target_compile_options(${obj} PRIVATE $<TARGET_PROPERTY:${lib},COMPILE_OPTIONS>)
+        endforeach()
+        target_compile_definitions(allocation-test-ggml.c PRIVATE malloc=test_malloc free=test_free)
+        if (APPLE)
+            target_compile_definitions(allocation-test-ggml.c PRIVATE vm_allocate=test_vm_allocate vm_deallocate=test_vm_deallocate)
+        endif()
+        # Apple TSan builds use the POSIX allocation path too.
+        target_compile_definitions(allocation-test-ggml.c PRIVATE posix_memalign=test_posix_memalign)
+        foreach(fn IN ITEMS mutex_init mutex_destroy cond_init cond_destroy create join)
+            target_compile_definitions(allocation-test-ggml-cpu.c PRIVATE pthread_${fn}=test_pthread_${fn})
+        endforeach()
+        target_compile_definitions(allocation-test-ggml-cpu.cpp PRIVATE ggml_is_numa=test_ggml_is_numa
+            ggml_graph_plan=test_ggml_graph_plan ggml_backend_reg_dev_get=test_ggml_backend_reg_dev_get)
+        add_executable(test-cpu-allocation-failures test-cpu-allocation-failures.cpp)
+        target_link_libraries(test-cpu-allocation-failures PRIVATE allocation-test-ggml.c allocation-test-ggml-cpu.c allocation-test-ggml-cpu.cpp ggml ggml-cpu)
+        add_test(NAME test-cpu-allocation-failures COMMAND $<TARGET_FILE:test-cpu-allocation-failures>)
+    endif()
+elseif (TARGET ggml-cpu AND GGML_BACKEND_DL AND NOT OPENASR_VERIFIED_BACKEND_LOADING_ONLY)
+    add_executable(test-cpu-allocation-requirements-dl test-cpu-allocation-requirements-dl.c)
+    target_include_directories(test-cpu-allocation-requirements-dl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(test-cpu-allocation-requirements-dl PRIVATE ggml)
+    add_test(NAME test-cpu-allocation-requirements-dl COMMAND $<TARGET_FILE:test-cpu-allocation-requirements-dl> $<TARGET_FILE:ggml-cpu>)
+endif()
+
 # bounded GGUF parser C ABI and typed-limit smoke contract
 set(TEST_TARGET test-gguf-bounded)
 add_executable(${TEST_TARGET} ${TEST_TARGET}.c)

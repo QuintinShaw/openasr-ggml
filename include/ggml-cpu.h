@@ -24,6 +24,64 @@ extern "C" {
         bool use_ref;
     };
 
+    // Control object allocated separately from a direct CPU buffer payload.
+    #define GGML_CPU_BUFFER_CONTROL_BYTES_V1_PROC "ggml_cpu_buffer_control_bytes_v1"
+    typedef size_t (*ggml_cpu_buffer_control_bytes_v1_t)(void);
+
+    // Exact engine-requested CPU backend initialization allocations. The
+    // temporary ggml_cpu_init context is released before the two retained
+    // backend objects are allocated. Runtime/OS allocator overhead and
+    // one-time process-global initialization are not included. This query warms
+    // process-global CPU extensions before bounded use. Failure is retryable;
+    // successfully constructed extension singletons can persist across retries.
+    #define GGML_BACKEND_CPU_INIT_REQUIREMENTS_V1_PROC "ggml_backend_cpu_init_requirements_v1"
+    struct ggml_backend_cpu_init_requirements_v1 {
+        uint32_t struct_size;
+        uint32_t reserved;
+        size_t cpu_init_temporary_bytes;
+        size_t backend_context_bytes;
+        size_t backend_object_bytes;
+        size_t retained_requested_bytes;
+        size_t peak_requested_bytes;
+    };
+    typedef bool (*ggml_backend_cpu_init_requirements_v1_t)(struct ggml_backend_cpu_init_requirements_v1 * requirements);
+    GGML_BACKEND_API bool ggml_backend_cpu_init_requirements_v1(struct ggml_backend_cpu_init_requirements_v1 * requirements);
+
+    // Exact native allocations requested by a disposable CPU threadpool.
+    // The returned count excludes OS-managed thread stacks and allocator metadata.
+    #define GGML_CPU_THREADPOOL_REQUIREMENTS_V1_PROC "ggml_cpu_threadpool_requirements_v1"
+    struct ggml_cpu_threadpool_requirements_v1 {
+        uint32_t struct_size;
+        uint32_t n_threads;
+        size_t threadpool_bytes;
+        size_t worker_bytes;
+        size_t total_requested_bytes;
+    };
+    typedef bool (*ggml_cpu_threadpool_requirements_v1_t)(int n_threads, struct ggml_cpu_threadpool_requirements_v1 * requirements);
+    GGML_BACKEND_API bool ggml_cpu_threadpool_requirements_v1(int n_threads, struct ggml_cpu_threadpool_requirements_v1 * requirements);
+
+    // Scoped graph requirements for the CPU backend's known direct execution
+    // allocations. The caller must separately account graph planning,
+    // extension/plugin initialization and OS-managed thread resources.
+    // Requires successful init_requirements_v1 on this plugin and a disposable
+    // pool (external pool capacity cannot be guaranteed). NUMA must stay
+    // disabled from the query through execution (affinity masks are unquoted).
+    #define GGML_BACKEND_CPU_GRAPH_REQUIREMENTS_V1_PROC "ggml_backend_cpu_graph_requirements_v1"
+    struct ggml_backend_cpu_graph_requirements_v1 {
+        uint32_t struct_size;
+        uint32_t effective_threads;
+        size_t workspace_before_bytes;
+        size_t workspace_after_bytes;
+        size_t workspace_replacement_peak_extra_bytes;
+        size_t workspace_retained_delta_bytes;
+        size_t cpu_init_temporary_bytes;
+        size_t disposable_threadpool_bytes;
+        size_t execution_transient_peak_bytes;
+        size_t incremental_peak_bytes;
+    };
+    typedef bool (*ggml_backend_cpu_graph_requirements_v1_t)(ggml_backend_t backend, const struct ggml_cgraph * graph, struct ggml_backend_cpu_graph_requirements_v1 * requirements);
+    GGML_BACKEND_API bool ggml_backend_cpu_graph_requirements_v1(ggml_backend_t backend, const struct ggml_cgraph * graph, struct ggml_backend_cpu_graph_requirements_v1 * requirements);
+
     // numa strategies
     enum ggml_numa_strategy {
         GGML_NUMA_STRATEGY_DISABLED   = 0,

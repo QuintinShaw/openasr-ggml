@@ -4,9 +4,11 @@
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
+#include "ggml-context-impl.h"
 #include "amx/amx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -251,10 +253,101 @@ static ggml_guid_t ggml_backend_cpu_guid(void) {
     return &guid;
 }
 
+// Extension constructors can re-enter the CPU registry. Warm them here, not
+// in registry construction, and publish only the fully initialized vector.
+static std::atomic<bool> cpu_extensions_ready{false};
+
+bool ggml_backend_cpu_init_requirements_v1(struct ggml_backend_cpu_init_requirements_v1 * requirements) {
+    if (requirements == nullptr || requirements->struct_size < sizeof(*requirements)) {
+        return false;
+    }
+    struct ggml_context_allocation_requirements_v1 temporary = {};
+    temporary.struct_size = sizeof(temporary);
+    const ggml_init_params init_params = { 0, nullptr, false };
+    if (!ggml_context_requirements_impl(init_params, &temporary) ||
+            sizeof(ggml_backend_cpu_context) > SIZE_MAX - sizeof(ggml_backend)) {
+        return false;
+    }
+    if (ggml_is_numa()) {
+        return false;
+    }
+    if (!cpu_extensions_ready.load(std::memory_order_acquire)) {
+        try {
+            ggml_backend_cpu_get_extra_buffer_types();
+            cpu_extensions_ready.store(true, std::memory_order_release);
+        } catch (...) {
+            return false;
+        }
+    }
+    const size_t retained = sizeof(ggml_backend_cpu_context) + sizeof(ggml_backend);
+    const struct ggml_backend_cpu_init_requirements_v1 result = {
+        sizeof(result), 0, temporary.total_requested_bytes,
+        sizeof(ggml_backend_cpu_context), sizeof(ggml_backend), retained,
+        std::max(temporary.total_requested_bytes, retained),
+    };
+    *requirements = result;
+    return true;
+}
+
+bool ggml_backend_cpu_graph_requirements_v1(
+        ggml_backend_t backend, const struct ggml_cgraph * graph,
+        struct ggml_backend_cpu_graph_requirements_v1 * requirements) try {
+    if (!cpu_extensions_ready.load(std::memory_order_acquire) || ggml_is_numa()) {
+        return false;
+    }
+    if (backend == nullptr || graph == nullptr || requirements == nullptr ||
+            requirements->struct_size < sizeof(*requirements) || !ggml_backend_is_cpu(backend)) {
+        return false;
+    }
+    const ggml_backend_cpu_context * ctx = (const ggml_backend_cpu_context *) backend->context;
+    if (ctx == nullptr || ctx->memory_health != GGML_BACKEND_MEMORY_HEALTHY || ctx->threadpool != nullptr) {
+        return false;
+    }
+    const ggml_cplan plan = ggml_graph_plan(graph, ctx->n_threads, nullptr);
+    if (plan.n_threads <= 0 || plan.n_threads > GGML_MAX_N_THREADS) {
+        return false;
+    }
+    struct ggml_context_allocation_requirements_v1 temporary = {};
+    temporary.struct_size = sizeof(temporary);
+    const ggml_init_params init_params = { 0, nullptr, false };
+    if (!ggml_context_requirements_impl(init_params, &temporary)) {
+        return false;
+    }
+    struct ggml_cpu_threadpool_requirements_v1 threadpool = {};
+    threadpool.struct_size = sizeof(threadpool);
+    if (!ggml_cpu_threadpool_requirements_v1(plan.n_threads, &threadpool)) {
+        return false;
+    }
+    const size_t threadpool_bytes = threadpool.total_requested_bytes;
+    const size_t before = ctx->work_size;
+    const size_t after = std::max(before, plan.work_size);
+    const size_t retained_delta = after - before;
+    const size_t replace_peak = after > before ? after : 0;
+    const size_t transient = std::max(temporary.total_requested_bytes, threadpool_bytes);
+    if (retained_delta > SIZE_MAX - transient) {
+        return false;
+    }
+    const struct ggml_backend_cpu_graph_requirements_v1 result = {
+        sizeof(result), (uint32_t) plan.n_threads, before, after, replace_peak,
+        retained_delta, temporary.total_requested_bytes, threadpool_bytes,
+        transient, std::max(replace_peak, retained_delta + transient),
+    };
+    *requirements = result;
+    return true;
+} catch (...) {
+    return false;
+}
+
 ggml_backend_t ggml_backend_cpu_init(void) {
     // initialize CPU backend now to avoid slowing the first graph computation
     ggml_cpu_init();
 
+    // Registry lookup calls ggml_cpu_init again. Finish its temporary
+    // allocation before allocating either retained object.
+    ggml_backend_dev_t device = ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0);
+    if (device == nullptr) {
+        return nullptr;
+    }
     struct ggml_backend_cpu_context * ctx = new (std::nothrow) ggml_backend_cpu_context;
     if (ctx == NULL) {
         return NULL;
@@ -278,7 +371,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ggml_backend_t cpu_backend = new (std::nothrow) ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
         /* .iface   = */ ggml_backend_cpu_i,
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
+        /* .device  = */ device,
         /* .context = */ ctx,
     };
 
@@ -1197,6 +1290,10 @@ static const ggml_backend_memory_api_v1 * ggml_backend_cpu_memory_get_api_v1(voi
     return &api;
 }
 
+static size_t ggml_cpu_buffer_control_bytes_v1(void) {
+    return sizeof(struct ggml_backend_buffer);
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -1223,6 +1320,21 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, GGML_BACKEND_MEMORY_API_V1_PROC) == 0) {
         return (void *) ggml_backend_cpu_memory_get_api_v1;
+    }
+    if (strcmp(name, GGML_CPU_BUFFER_CONTROL_BYTES_V1_PROC) == 0) {
+        return (void *) ggml_cpu_buffer_control_bytes_v1;
+    }
+    if (strcmp(name, GGML_CONTEXT_ALLOCATION_REQUIREMENTS_V1_PROC) == 0) {
+        return (void *) ggml_context_requirements_impl;
+    }
+    if (strcmp(name, GGML_BACKEND_CPU_INIT_REQUIREMENTS_V1_PROC) == 0) {
+        return (void *) ggml_backend_cpu_init_requirements_v1;
+    }
+    if (strcmp(name, GGML_CPU_THREADPOOL_REQUIREMENTS_V1_PROC) == 0) {
+        return (void *) ggml_cpu_threadpool_requirements_v1;
+    }
+    if (strcmp(name, GGML_BACKEND_CPU_GRAPH_REQUIREMENTS_V1_PROC) == 0) {
+        return (void *) ggml_backend_cpu_graph_requirements_v1;
     }
 
     // threadpool - TODO:  move to ggml-base
