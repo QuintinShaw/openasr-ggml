@@ -670,6 +670,24 @@ extern "C" {
 
     GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
 
+    // Exact engine-requested allocation sizes for ggml_try_init/ggml_init.
+    // Allocator metadata, fragmentation and external buffers are excluded.
+    // On failure the output is unchanged. struct_size must be initialized to
+    // sizeof(struct ggml_context_allocation_requirements_v1).
+    #define GGML_CONTEXT_ALLOCATION_REQUIREMENTS_V1_PROC "ggml_context_allocation_requirements_v1"
+    struct ggml_context_allocation_requirements_v1 {
+        uint32_t struct_size;
+        uint32_t reserved;
+        size_t context_bytes;
+        size_t aligned_buffer_size;
+        size_t allocated_buffer_bytes;
+        size_t total_requested_bytes;
+    };
+
+    GGML_API bool ggml_context_allocation_requirements_v1(
+            struct ggml_init_params params,
+            struct ggml_context_allocation_requirements_v1 * requirements);
+
     // main
 
     GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);

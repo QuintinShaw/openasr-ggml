@@ -546,6 +546,12 @@ extern "C" {
     GGML_API const char *       ggml_backend_reg_name(ggml_backend_reg_t reg);
     GGML_API size_t             ggml_backend_reg_dev_count(ggml_backend_reg_t reg);
     GGML_API ggml_backend_dev_t ggml_backend_reg_dev_get(ggml_backend_reg_t reg, size_t index);
+    // Query ONLY with ggml_backend_reg_get_proc_address(NULL, name). A non-null
+    // registry can forward to a plugin on older bases and cannot prove that
+    // the base releases the CPU payload on control allocation failure.
+    #define GGML_BACKEND_CPU_BUFFER_FAILURE_ATOMIC_V1_PROC "ggml_backend_cpu_buffer_failure_atomic_v1"
+    typedef bool (*ggml_backend_cpu_buffer_failure_atomic_v1_t)(void);
+
     GGML_API void *             ggml_backend_reg_get_proc_address(ggml_backend_reg_t reg, const char * name);
 
     // Shared no-throw adapters for optional registry procedures. Callers must

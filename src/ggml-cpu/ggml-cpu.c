@@ -450,14 +450,14 @@ typedef pthread_t          ggml_thread_t;
 typedef CONDITION_VARIABLE ggml_cond_t;
 typedef SRWLOCK            ggml_mutex_t;
 
-#define ggml_mutex_init(m)   InitializeSRWLock(m)
+#define ggml_mutex_init(m)   (InitializeSRWLock(m), 0)
 #define ggml_mutex_destroy(m)
 #define ggml_mutex_lock(m)   AcquireSRWLockExclusive(m)
 #define ggml_mutex_unlock(m) ReleaseSRWLockExclusive(m)
 #define ggml_mutex_lock_shared(m)   AcquireSRWLockShared(m)
 #define ggml_mutex_unlock_shared(m) ReleaseSRWLockShared(m)
 
-#define ggml_cond_init(c)    InitializeConditionVariable(c)
+#define ggml_cond_init(c)    (InitializeConditionVariable(c), 0)
 #define ggml_cond_destroy(c)
 #define ggml_cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, CONDITION_VARIABLE_LOCKMODE_SHARED)
 #define ggml_cond_broadcast(c) WakeAllConditionVariable(c)
@@ -535,6 +535,27 @@ struct ggml_compute_state {
     struct ggml_threadpool * threadpool;
     int ith;
 };
+
+bool ggml_cpu_threadpool_requirements_v1(int n_threads, struct ggml_cpu_threadpool_requirements_v1 * requirements) {
+    if (requirements == NULL || requirements->struct_size < sizeof(*requirements) ||
+            n_threads <= 0 || n_threads > GGML_MAX_N_THREADS ||
+            (size_t) n_threads > SIZE_MAX / sizeof(struct ggml_compute_state)) {
+        return false;
+    }
+    const size_t workers = (size_t) n_threads * sizeof(struct ggml_compute_state);
+    if (workers > SIZE_MAX - sizeof(struct ggml_threadpool)) {
+        return false;
+    }
+    const struct ggml_cpu_threadpool_requirements_v1 result = {
+        .struct_size = sizeof(result),
+        .n_threads = (uint32_t) n_threads,
+        .threadpool_bytes = sizeof(struct ggml_threadpool),
+        .worker_bytes = workers,
+        .total_requested_bytes = sizeof(struct ggml_threadpool) + workers,
+    };
+    *requirements = result;
+    return true;
+}
 
 // Helpers for polling loops
 #if defined(__aarch64__) && ( defined(__clang__) || defined(__GNUC__) )
@@ -2969,12 +2990,8 @@ static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask
     }
 }
 
-void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
-    if (!threadpool) return;
-
-    const int n_threads = threadpool->n_threads;
-
 #ifndef GGML_USE_OPENMP
+static void ggml_threadpool_stop_workers(struct ggml_threadpool * threadpool, int n_threads) {
     struct ggml_compute_state* workers = threadpool->workers;
 
     ggml_mutex_lock(&threadpool->mutex);
@@ -2991,9 +3008,18 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
         UNUSED(rc);
     }
 
-    ggml_mutex_destroy(&threadpool->mutex);
     ggml_cond_destroy(&threadpool->cond);
-#endif // GGML_USE_OPENMP
+    ggml_mutex_destroy(&threadpool->mutex);
+}
+#endif
+
+void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+    if (!threadpool) return;
+
+    const int n_threads = threadpool->n_threads;
+#ifndef GGML_USE_OPENMP
+    ggml_threadpool_stop_workers(threadpool, n_threads);
+#endif
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
@@ -3554,8 +3580,14 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
 
-    struct ggml_threadpool * threadpool =
-        ggml_aligned_malloc(sizeof(struct ggml_threadpool));
+    struct ggml_cpu_threadpool_requirements_v1 requirements = { .struct_size = sizeof(requirements) };
+    if (tpp == NULL || !ggml_cpu_threadpool_requirements_v1(tpp->n_threads, &requirements)) {
+        return NULL;
+    }
+    struct ggml_threadpool * threadpool = ggml_aligned_malloc(requirements.threadpool_bytes);
+    if (threadpool == NULL) {
+        return NULL;
+    }
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
@@ -3574,9 +3606,13 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     }
 
     // Allocate and init workers state
-    const size_t workers_size = sizeof(struct ggml_compute_state) * tpp->n_threads;
+    const size_t workers_size = requirements.worker_bytes;
     struct ggml_compute_state * workers = ggml_aligned_malloc(workers_size);
 
+    if (workers == NULL) {
+        ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+        return NULL;
+    }
     memset(workers, 0, workers_size);
     for (int j = 0; j < tpp->n_threads; j++) {
         workers[j].threadpool = threadpool;
@@ -3593,8 +3629,17 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
     }
 #else // GGML_USE_OPENMP
-    ggml_mutex_init(&threadpool->mutex);
-    ggml_cond_init(&threadpool->cond);
+    if (ggml_mutex_init(&threadpool->mutex) != 0) {
+        ggml_aligned_free(workers, workers_size);
+        ggml_aligned_free(threadpool, requirements.threadpool_bytes);
+        return NULL;
+    }
+    if (ggml_cond_init(&threadpool->cond) != 0) {
+        ggml_mutex_destroy(&threadpool->mutex);
+        ggml_aligned_free(workers, workers_size);
+        ggml_aligned_free(threadpool, requirements.threadpool_bytes);
+        return NULL;
+    }
 
     // Spin the threads for all workers, and update CPU placements.
     // Place the main thread last (towards the higher numbered CPU cores).
@@ -3605,7 +3650,13 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
 
         int32_t rc = ggml_thread_create(&workers[j].thrd, NULL, ggml_graph_compute_secondary_thread, &workers[j]);
-        GGML_ASSERT(rc == 0);
+        if (rc != 0) {
+            // Join only started workers but refund the full worker allocation.
+            ggml_threadpool_stop_workers(threadpool, j);
+            ggml_aligned_free(workers, workers_size);
+            ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+            return NULL;
+        }
     }
 
     ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
@@ -3644,6 +3695,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
         threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        if (threadpool == NULL) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
@@ -4104,7 +4158,9 @@ void ggml_cpu_init(void) {
     // needed to initialize ggml_time
     {
         struct ggml_init_params params = { 0, NULL, false };
-        struct ggml_context * ctx = ggml_init(params);
+        // Time initialization precedes either fallible allocation. No context
+        // contents are needed; a null result can safely be freed here.
+        struct ggml_context * ctx = ggml_try_init(params);
         ggml_free(ctx);
     }
 
