@@ -472,6 +472,31 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 #endif
 
 #if GGML_METAL_EMBED_LIBRARY
+#if GGML_METAL_EMBED_LIBRARY_BINARY
+    extern const char ggml_metallib_baseline_start[], ggml_metallib_baseline_end[];
+    extern const char ggml_metallib_bf16_start[], ggml_metallib_bf16_end[];
+    extern const char ggml_metallib_tensor_start[], ggml_metallib_tensor_end[];
+    const char * start = ggml_metallib_baseline_start;
+    const char * end = ggml_metallib_baseline_end;
+    if (ggml_metal_device_get_props(dev)->has_tensor) {
+        start = ggml_metallib_tensor_start; end = ggml_metallib_tensor_end;
+    } else if (ggml_metal_device_get_props(dev)->has_bfloat) {
+        start = ggml_metallib_bf16_start; end = ggml_metallib_bf16_end;
+    }
+    NSError * error = nil;
+    dispatch_data_t data = dispatch_data_create(start, (size_t) (end - start),
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{});
+    res->objs[0] = [device newLibraryWithData:data error:&error];
+    dispatch_release(data);
+    res->single_library = true;
+    if (!res->objs[0]) {
+        GGML_LOG_ERROR("%s: failed to load embedded Metal library: %s\n", __func__,
+            error ? [[error description] UTF8String] : "unknown");
+        ggml_metal_library_free(res);
+        return NULL;
+    }
+    return res;
+#else
     GGML_LOG_INFO("%s: using embedded metal library\n", __func__);
 
     // start/end symbols emitted by CMake (see CMakeLists.txt), one pair per kind
@@ -504,6 +529,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     }
 
     return res;
+#endif // GGML_METAL_EMBED_LIBRARY_BINARY
 #else
 #ifdef SWIFT_PACKAGE
     NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
@@ -837,6 +863,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    bool concurrent;
+    id<MTLComputePipelineState> current_pipeline;
+    id<MTLComputePipelineState> cancel_gate_pipeline;
+    id<MTLBuffer> cancel_abort_flag;
+    NSUInteger cancel_abort_flag_offset;
+    id<MTLBuffer> cancel_indirect_args;
+    NSUInteger cancel_indirect_args_offset;
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -849,6 +882,8 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     } else {
         res->obj = [cmd_buf computeCommandEncoder];
     }
+
+    res->concurrent = concurrent;
 
     [res->obj retain];
 
@@ -875,7 +910,24 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
         GGML_ABORT("%s: nil Metal pipeline (missing kernel; see compile_pipeline log above)\n", __func__);
     }
 
+    encoder->current_pipeline = pipeline.pipeline->obj;
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+}
+
+void ggml_metal_encoder_set_cancel_buffers(
+        ggml_metal_encoder_t encoder,
+        struct ggml_metal_pipeline_with_params gate_pipeline,
+        struct ggml_metal_buffer_id abort_flag,
+        struct ggml_metal_buffer_id indirect_args) {
+    GGML_ASSERT(!encoder->concurrent);
+    GGML_ASSERT(gate_pipeline.pipeline != NULL);
+    GGML_ASSERT(abort_flag.metal != NULL);
+    GGML_ASSERT(indirect_args.metal != NULL);
+    encoder->cancel_gate_pipeline = gate_pipeline.pipeline->obj;
+    encoder->cancel_abort_flag = (id<MTLBuffer>) abort_flag.metal;
+    encoder->cancel_abort_flag_offset = abort_flag.offs;
+    encoder->cancel_indirect_args = (id<MTLBuffer>) indirect_args.metal;
+    encoder->cancel_indirect_args_offset = indirect_args.offs;
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
@@ -894,6 +946,32 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    if (encoder->cancel_gate_pipeline != nil) {
+        GGML_ASSERT(encoder->current_pipeline != nil);
+        struct ggml_metal_cancel_dispatch_args desired = {
+            (uint32_t) tg0,
+            (uint32_t) tg1,
+            (uint32_t) tg2,
+            0,
+        };
+        [encoder->obj setComputePipelineState:encoder->cancel_gate_pipeline];
+        [encoder->obj setBuffer:encoder->cancel_abort_flag
+                         offset:encoder->cancel_abort_flag_offset
+                        atIndex:GGML_METAL_CANCEL_ABORT_BUFFER_INDEX];
+        [encoder->obj setBytes:&desired
+                        length:sizeof(desired)
+                       atIndex:GGML_METAL_CANCEL_DESIRED_BUFFER_INDEX];
+        [encoder->obj setBuffer:encoder->cancel_indirect_args
+                         offset:encoder->cancel_indirect_args_offset
+                        atIndex:GGML_METAL_CANCEL_INDIRECT_BUFFER_INDEX];
+        [encoder->obj dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [encoder->obj setComputePipelineState:encoder->current_pipeline];
+        [encoder->obj dispatchThreadgroupsWithIndirectBuffer:encoder->cancel_indirect_args
+                                      indirectBufferOffset:encoder->cancel_indirect_args_offset
+                                     threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+        return;
+    }
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
@@ -1279,9 +1357,22 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     }
                 }
 
-                dev->props.use_residency_sets = true;
+#if TARGET_OS_OSX
+            const bool supports_gpu_family_apple7 = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+            // Apple-Silicon Macs before the Tensor API still benefit materially
+            // from wiring model buffers across warm graph submissions. Keep the
+            // conservative non-Tensor default on mobile, where the memory budget
+            // is tighter, and on Intel/eGPU devices without an Apple GPU family.
+            dev->props.use_residency_sets = dev->props.has_tensor || supports_gpu_family_apple7;
+#else
+            dev->props.use_residency_sets = dev->props.has_tensor;
+#endif
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-                dev->props.use_residency_sets = getenv("GGML_METAL_NO_RESIDENCY") == nil;
+            if (getenv("GGML_METAL_RESIDENCY_ENABLE") != NULL) {
+                dev->props.use_residency_sets = true;
+            } else if (getenv("GGML_METAL_NO_RESIDENCY") != NULL) {
+                dev->props.use_residency_sets = false;
+            }
 #endif
 
                 dev->props.use_shared_buffers = dev->props.has_unified_memory;
@@ -1504,26 +1595,29 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
     }
 }
 
-void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
+enum ggml_status ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
     id<MTLSharedEvent> event = ev->obj;
     const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
-    if (!res) {
-        GGML_ABORT("%s: failed to wait for event\n", __func__);
-    }
 
     GGML_UNUSED(dev);
+    return res ? GGML_STATUS_SUCCESS : GGML_STATUS_EXECUTION_FAILED;
 }
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
-        *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
-        size_t cur = dev->mtl_device.currentAllocatedSize;
-        // it's possible to allocate more than `recommendedMaxWorkingSetSize`
-        *free      = *total > cur ? *total - cur : 0;
+        *total = dev->mtl_device.recommendedMaxWorkingSetSize;
+        const size_t allocated = dev->mtl_device.currentAllocatedSize;
+        *free  = allocated < *total ? *total - allocated : 0;
     } else {
         *free = 0;
         *total = 0;
     }
+}
+
+size_t ggml_metal_device_get_buffer_allocation_size(ggml_metal_device_t dev, size_t size, bool shared) {
+    const MTLResourceOptions options = shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+    const MTLSizeAndAlign requirement = [dev->mtl_device heapBufferSizeAndAlignWithLength:size options:options];
+    return requirement.size;
 }
 
 static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
@@ -1698,6 +1792,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
                 case GGML_UNARY_OP_XIELU:
+                case GGML_UNARY_OP_SWOOSH:
                     return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
                 default:
                     return false;
@@ -1775,12 +1870,17 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ADD_ID:
             return ggml_is_contiguous_rows(op->src[0]) &&
                 ggml_is_contiguous_rows(op->src[1]) &&
+                ggml_is_contiguous_rows(op->src[2]) &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_ACC:
-            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) && op->src[0]->type == GGML_TYPE_F32;
+            return ggml_is_contiguous_rows(op->src[0]) &&
+                   ggml_is_contiguous_rows(op->src[1]) &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32;
         case GGML_OP_REPEAT:
         case GGML_OP_CONV_TRANSPOSE_1D:
             return true;
@@ -1917,6 +2017,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 576) {
                 return false;
             }
+            // The 320 and 576 kernels only exist with narrower values.
+            if ((op->src[1]->ne[0] == 320 || op->src[1]->ne[0] == 576) && op->src[1]->ne[0] == op->src[2]->ne[0]) {
+                return false;
+            }
             // the kernels exist for K == V and for these K > V pairs only
             if (op->src[1]->ne[0] != op->src[2]->ne[0] &&
                 !(op->src[1]->ne[0] ==  96 && op->src[2]->ne[0] ==  64) &&
@@ -1950,6 +2054,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     break;
                 default:
                     return false;
+            }
+            // The matrix kernel only instantiates 4 and 8 simdgroups. Precise
+            // Q8 needs F32 query and KV tiles even at the smaller size.
+            if (op->src[5] == NULL && op->src[1]->type == GGML_TYPE_Q8_0 &&
+                ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) {
+                const size_t min_smem = GGML_PAD((OP_FLASH_ATTN_EXT_NQPSG *
+                    (2 * op->src[0]->ne[0] + 2 * GGML_PAD(op->src[2]->ne[0], 64) +
+                     4 * OP_FLASH_ATTN_EXT_NCPSG) + 2 * 16 * 32 * 4) * sizeof(ggml_fp16_t), 16);
+                if (min_smem > dev->props.max_theadgroup_memory_size) return false;
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
@@ -2260,6 +2373,9 @@ static void * ggml_metal_host_malloc(size_t n) {
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    if (res == NULL) {
+        return NULL;
+    }
 
     res->dev = dev;
 

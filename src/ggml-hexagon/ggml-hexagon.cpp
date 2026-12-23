@@ -2768,16 +2768,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
+static enum ggml_status ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
     HEX_VERBOSE("ggml-hex: %s synchronize\n", sess->c_name());
 
-    // Wait until all pending ops complete
     sess->flush_sync();
-    if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
-    }
+    return sess->last_error > HTP_STATUS_OK ? GGML_STATUS_EXECUTION_FAILED : GGML_STATUS_SUCCESS;
 }
 
 enum ggml_hexagon_mem_range_type {
@@ -3037,9 +3034,9 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     return true;
 }
 
-static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+static enum ggml_status ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     if (!ggml_backend_is_hexagon(backend_src) || !ggml_backend_is_hexagon(backend_dst)) {
-        return false;
+        return GGML_STATUS_FAILED;
     }
 
     dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
@@ -3050,13 +3047,13 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
     if (sess_src == sess_dst) {
         HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n", sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
         sess_src->enqueue_cpy(src, dst);
-        return true;
+        return GGML_STATUS_SUCCESS;
     }
 
     if (sess_src->phys_idx != sess_dst->phys_idx)
-        return ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst);
+        return ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 
-    return ggml_hexagon_cpy_tensor_async_virt(backend_src, backend_dst, src, dst);
+    return ggml_hexagon_cpy_tensor_async_virt(backend_src, backend_dst, src, dst) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_dev_t dev) {
@@ -3077,9 +3074,9 @@ static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_d
     };
 }
 
-static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_event * hex_event) {
+static enum ggml_status ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_event * hex_event) {
     if (hex_event->seq == 0) {
-        return;
+        return GGML_STATUS_SUCCESS;
     }
 
     HEX_VERBOSE("ggml-hex: %s event-synchronize : event %p seq 0x%x fence %p\n",
@@ -3095,13 +3092,15 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
         if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
             uint32_t status = fence[1].load(std::memory_order_acquire);
             if (status > HTP_STATUS_OK) {
-                GGML_ABORT("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-                           hex_event->sess->c_name(), status_to_str(status));
+                GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
+                               hex_event->sess->c_name(), status_to_str(status));
+                return GGML_STATUS_EXECUTION_FAILED;
             }
             break;
         }
         std::this_thread::yield();
     }
+    return GGML_STATUS_SUCCESS;
 }
 
 static void ggml_backend_hexagon_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
@@ -3113,12 +3112,12 @@ static void ggml_backend_hexagon_device_event_free(ggml_backend_dev_t dev, ggml_
     delete event;
 }
 
-static void ggml_backend_hexagon_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+static enum ggml_status ggml_backend_hexagon_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     auto * hex_event = static_cast<ggml_hexagon_event *>(event->context);
-    ggml_hexagon_event_synchronize(dev, hex_event);
+    return ggml_hexagon_event_synchronize(dev, hex_event);
 }
 
-static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+static enum ggml_status ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     auto hex_event = static_cast<ggml_hexagon_event *>(event->context);
 
@@ -3129,14 +3128,15 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
 
     HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
                 sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
+    return sess->last_error > HTP_STATUS_OK ? GGML_STATUS_EXECUTION_FAILED : GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+static enum ggml_status ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     auto hex_event = static_cast<ggml_hexagon_event *>(event->context);
 
     if (hex_event->seq == 0) {
-        return;
+        return GGML_STATUS_SUCCESS;
     }
 
     HEX_VERBOSE("ggml-hex: %s event-wait : event %p seq 0x%x fence %p\n",
@@ -3147,32 +3147,33 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
         if (sess != hex_event->sess) {
             sess->add_peer(hex_event->sess);
         }
-        return;
+        return GGML_STATUS_SUCCESS;
     }
 
     sess->add_peer(hex_event->sess);
     sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ true);
+    return sess->last_error > HTP_STATUS_OK ? GGML_STATUS_EXECUTION_FAILED : GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static enum ggml_status ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     HEX_VERBOSE("ggml-hex: %s set-tensor-async %s : data %p offset %zu size %zu usage %d\n",
                 sess->c_name(), tensor->name, data, offset, size, tensor->buffer ? (int) tensor->buffer->usage : -1);
-    ggml_backend_tensor_set(tensor, data, offset, size);
+    return ggml_backend_tensor_set(tensor, data, offset, size);
 }
 
-static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+static enum ggml_status ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     HEX_VERBOSE("ggml-hex: %s get-tensor-async %s : data %p offset %zu size %zu usage %d\n",
                 sess->c_name(), tensor->name, data, offset, size, tensor->buffer ? (int) tensor->buffer->usage : -1);
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s get-tensor-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        return GGML_STATUS_EXECUTION_FAILED;
     }
-    ggml_backend_tensor_get(tensor, data, offset, size);
+    return ggml_backend_tensor_get(tensor, data, offset, size);
 }
 
-static void ggml_backend_hexagon_set_tensor_2d_async(ggml_backend_t backend,
+static enum ggml_status ggml_backend_hexagon_set_tensor_2d_async(ggml_backend_t backend,
                                                      struct ggml_tensor * tensor,
                                                      const void * data,
                                                      size_t offset,
@@ -3183,10 +3184,10 @@ static void ggml_backend_hexagon_set_tensor_2d_async(ggml_backend_t backend,
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     HEX_VERBOSE("ggml-hex: %s set-tensor-2d-async %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, tensor->buffer ? (int) tensor->buffer->usage : -1);
-    ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+    return ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
-static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
+static enum ggml_status ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
                                                      const struct ggml_tensor * tensor,
                                                      void * data,
                                                      size_t offset,
@@ -3199,9 +3200,9 @@ static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, tensor->buffer ? (int) tensor->buffer->usage : -1);
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s get-tensor-2d-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        return GGML_STATUS_EXECUTION_FAILED;
     }
-    ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+    return ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
 static struct ggml_backend_i hexagon_backend_i = {
@@ -3218,8 +3219,8 @@ static struct ggml_backend_i hexagon_backend_i = {
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ NULL,
     /* .graph_compute           = */ ggml_backend_hexagon_graph_compute,
-    /* .event_record            = */ ggml_backend_hexagon_event_record,
-    /* .event_wait              = */ ggml_backend_hexagon_event_wait,
+    /* .event_record_status     = */ ggml_backend_hexagon_event_record,
+    /* .event_wait_status       = */ ggml_backend_hexagon_event_wait,
     /* .graph_optimize          = */ ggml_backend_hexagon_graph_optimize,
 };
 

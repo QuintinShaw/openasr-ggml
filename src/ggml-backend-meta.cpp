@@ -582,6 +582,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return ret;
     };
 
+    // Stateful nonlinear sequence operations cannot be reconstructed from
+    // independently computed partial sums. Keep them replicated until a
+    // dedicated, shape-aware batch sharding contract exists.
+    auto handle_mirrored_only = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        for (size_t i = 0; i < GGML_MAX_SRC; ++i) {
+            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                continue;
+            }
+            GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    };
+
     // Some ops process data on a per-row bases:
     auto handle_per_row = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0);
@@ -1048,6 +1061,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_CUMSUM:
             case GGML_OP_MEAN:
             case GGML_OP_ARGMAX:
+            case GGML_OP_ARGMAX_FIRST:
             case GGML_OP_COUNT_EQUAL: {
                 split_state = handle_per_row(src_ss);
             } break;
@@ -1167,6 +1181,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_FLASH_ATTN_EXT: {
                 split_state = handle_flash_attn_ext(src_ss);
             } break;
+            case GGML_OP_FLASH_ATTN_REL_POS: {
+                // CPU-only local op: treat as generic scalar-split unavailable.
+                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
             case GGML_OP_FLASH_ATTN_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1195,6 +1213,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_DSV4_HC_POST:
             case GGML_OP_TOP_K_MASK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
+            case GGML_OP_LSTM_SEQ: {
+                split_state = handle_mirrored_only(src_ss);
             } break;
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
@@ -1509,6 +1530,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
+static void ggml_backend_meta_require_status(enum ggml_status status) {
+    if (status != GGML_STATUS_SUCCESS) {
+        throw ggml_backend_exception { status, 0 };
+    }
+}
+
 static void ggml_backend_meta_buffer_memset_tensor(
         ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
@@ -1540,8 +1567,8 @@ static void ggml_backend_meta_buffer_memset_tensor(
                         GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
                         for (int64_t row = 0; row < row_count; row++) {
-                            ggml_backend_tensor_memset(simple_tensor, value,
-                                    simple_offsets[j] + (row_start + row)*simple_tensor->nb[1], nbytes);
+                            ggml_backend_meta_require_status(ggml_backend_tensor_memset(simple_tensor, value,
+                                    simple_offsets[j] + (row_start + row)*simple_tensor->nb[1], nbytes));
                         }
                         simple_offsets[j] += nbytes;
                     }
@@ -1565,8 +1592,8 @@ static void ggml_backend_meta_buffer_memset_tensor(
                     ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                     const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
                     for (int64_t row = 0; row < row_count; row++) {
-                        ggml_backend_tensor_memset(simple_tensor, value,
-                                simple_offsets[j] + (row_start + row)*simple_tensor->nb[2], nbytes);
+                        ggml_backend_meta_require_status(ggml_backend_tensor_memset(simple_tensor, value,
+                                simple_offsets[j] + (row_start + row)*simple_tensor->nb[2], nbytes));
                     }
                     simple_offsets[j] += nbytes;
                 }
@@ -1591,7 +1618,7 @@ static void ggml_backend_meta_buffer_memset_tensor(
                     continue;
                 }
                 for (int64_t i = i_start; i < i_stop; i++) {
-                    ggml_backend_tensor_memset(simple_tensor, value, i*chunk_size, chunk_size);
+                    ggml_backend_meta_require_status(ggml_backend_tensor_memset(simple_tensor, value, i*chunk_size, chunk_size));
                 }
             }
         } break;
@@ -1602,14 +1629,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                ggml_backend_tensor_memset(simple_tensor, value, offset, size);
+                ggml_backend_meta_require_status(ggml_backend_tensor_memset(simple_tensor, value, offset, size));
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
             for (size_t j = 0; j < n_bufs; j++) {
                 if (split_state.ne[j] != 0) {
                     ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    ggml_backend_tensor_memset(simple_tensor, value, offset, size);
+                    ggml_backend_meta_require_status(ggml_backend_tensor_memset(simple_tensor, value, offset, size));
                 }
             }
         } break;
@@ -1703,7 +1730,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     continue;
                 }
                 const size_t simple_offset = i_start * chunk_size_j;
-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
+                ggml_backend_meta_require_status(ggml_backend_tensor_set_2d(
+                    simple_tensor, (const char *) data + offset_j, simple_offset,
+                    chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full));
                 offset_j += chunk_size_j;
             }
             GGML_ASSERT(offset_j == chunk_size_full);
@@ -1711,14 +1740,15 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                ggml_backend_tensor_set(simple_tensor, data, offset, size);
+                ggml_backend_meta_require_status(
+                    ggml_backend_tensor_set(simple_tensor, data, offset, size));
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
             for (size_t j = 0; j < n_bufs; j++) {
                 if (split_state.ne[j] != 0) {
                     ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    ggml_backend_tensor_set(simple_tensor, data, offset, size);
+                    ggml_backend_meta_require_status(ggml_backend_tensor_set(simple_tensor, data, offset, size));
                 }
             }
         } break;
@@ -1746,7 +1776,8 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 const float * partial = has_contributor_mask && split_state.ne[j] == 0 ? zero.data() : tmp.data();
-                ggml_backend_tensor_set(simple_tensor, partial, offset, size);
+                ggml_backend_meta_require_status(
+                    ggml_backend_tensor_set(simple_tensor, partial, offset, size));
             }
         } break;
         default: {
@@ -1839,7 +1870,9 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                     continue;
                 }
                 const size_t simple_offset = i_start * chunk_size_j;
-                ggml_backend_tensor_get_2d(simple_tensor, (char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
+                ggml_backend_meta_require_status(ggml_backend_tensor_get_2d(
+                    simple_tensor, (char *) data + offset_j, simple_offset,
+                    chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full));
                 offset_j += chunk_size_j;
             }
             GGML_ASSERT(offset_j == chunk_size_full);
@@ -1847,13 +1880,14 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             // TODO other simple backend may be better
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
-            ggml_backend_tensor_get(simple_tensor, data, offset, size);
+            ggml_backend_meta_require_status(
+                ggml_backend_tensor_get(simple_tensor, data, offset, size));
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
             for (size_t j = 0; j < n_bufs; j++) {
                 if (split_state.ne[j] != 0) {
                     const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    ggml_backend_tensor_get(simple_tensor, data, offset, size);
+                    ggml_backend_meta_require_status(ggml_backend_tensor_get(simple_tensor, data, offset, size));
                     break;
                 }
             }
@@ -1867,7 +1901,8 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     const size_t n_buffers = ggml_backend_meta_buffer_n_bufs(buffer);
     for (size_t i = 0; i < n_buffers; i++) {
-        ggml_backend_buffer_clear(ggml_backend_meta_buffer_simple_buffer(buffer, i), value);
+        ggml_backend_meta_require_status(ggml_backend_buffer_clear(
+            ggml_backend_meta_buffer_simple_buffer(buffer, i), value));
     }
 }
 
@@ -1875,7 +1910,8 @@ static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
     for (size_t i = 0; i < buf_ctx->bufs.size(); i++) {
-        ggml_backend_buffer_reset(ggml_backend_meta_buffer_simple_buffer(buffer, i));
+        ggml_backend_meta_require_status(ggml_backend_buffer_reset_status(
+            ggml_backend_meta_buffer_simple_buffer(buffer, i)));
     }
 }
 
@@ -2031,6 +2067,7 @@ struct ggml_backend_meta_context {
     uint64_t                    uid           = 0;
 
     void *                               comm_ctx       = nullptr;
+    ggml_backend_comm_free_t             comm_free      = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
@@ -2052,26 +2089,52 @@ struct ggml_backend_meta_context {
         name += ")";
 
         if (n_devs > 1) {
-            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
-            if (comm_init != nullptr) {
-                comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+            ggml_backend_dev_t first_device = ggml_backend_get_device(simple_backends[0]);
+            ggml_backend_reg_t first_reg = first_device == nullptr
+                ? nullptr : ggml_backend_dev_backend_reg(first_device);
+            ggml_backend_comm_init_t comm_init = first_reg == nullptr ? nullptr :
+                (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
+                    first_reg, "ggml_backend_comm_init");
+            comm_free = first_reg == nullptr ? nullptr :
+                (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
+                    first_reg, "ggml_backend_comm_free");
+            comm_allreduce = first_reg == nullptr ? nullptr :
+                (ggml_backend_comm_allreduce_tensor_t) ggml_backend_reg_get_proc_address(
+                    first_reg, "ggml_backend_comm_allreduce_tensor");
+            // Communication is an optional acceleration path. Only initialize
+            // it when the complete lifetime interface is present; otherwise the
+            // existing butterfly implementation remains authoritative.
+            if (comm_init != nullptr && comm_free != nullptr && comm_allreduce != nullptr) {
+                const enum ggml_status status = ggml_backend_noexcept_status([&]() {
+                    comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+                    return GGML_STATUS_SUCCESS;
+                });
+                if (status != GGML_STATUS_SUCCESS) {
+                    if (comm_ctx != nullptr) {
+                        (void) ggml_backend_noexcept_status([&]() {
+                            comm_free(comm_ctx);
+                            return GGML_STATUS_SUCCESS;
+                        });
+                        comm_ctx = nullptr;
+                    }
+                    for (auto & config : backend_configs) {
+                        ggml_backend_free(config.backend);
+                        config.backend = nullptr;
+                    }
+                    throw ggml_backend_exception { status, 0 };
+                }
             }
-        }
-        if (comm_ctx != nullptr) {
-            comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
-            GGML_ASSERT(comm_allreduce != nullptr);
         }
     }
 
     ~ggml_backend_meta_context() {
-        if (comm_ctx != nullptr) {
-            ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
-            GGML_ASSERT(comm_free != nullptr);
-            comm_free(comm_ctx);
+        if (comm_ctx != nullptr && comm_free != nullptr) {
+            // A provider destructor must never interrupt release of the other
+            // concrete backends owned by this meta backend.
+            (void) ggml_backend_noexcept_status([&]() {
+                comm_free(comm_ctx);
+                return GGML_STATUS_SUCCESS;
+            });
         }
         for (auto & bc : backend_configs) {
             ggml_backend_free(bc.backend);
@@ -2092,7 +2155,7 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static enum ggml_status ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
@@ -2119,33 +2182,37 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
                 if (chunk_size_j == 0) {
                     continue;
                 }
-                ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, offset, chunk_size_j,
+                const enum ggml_status status = ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, offset, chunk_size_j,
                     i_stop - i_start, chunk_size_j, chunk_size_full);
+                if (status != GGML_STATUS_SUCCESS) return status;
                 offset_j += chunk_size_j;
             }
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             for (size_t j = 0; j < n_backends; j++) {
-                ggml_backend_tensor_set_async(
+                const enum ggml_status status = ggml_backend_tensor_set_async(
                     ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
+                if (status != GGML_STATUS_SUCCESS) return status;
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
             for (size_t j = 0; j < n_backends; j++) {
                 if (split_state.ne[j] != 0) {
-                    ggml_backend_tensor_set_async(
+                    const enum ggml_status status = ggml_backend_tensor_set_async(
                         ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
+                    if (status != GGML_STATUS_SUCCESS) return status;
                 }
             }
         } break;
         default: {
-            GGML_ABORT("fatal error");
+            return GGML_STATUS_FAILED;
         }
     }
+    return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+static enum ggml_status ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
@@ -2172,8 +2239,9 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
                 if (chunk_size_j == 0) {
                     continue;
                 }
-                ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, (char *) data + offset_j, offset, chunk_size_j,
+                const enum ggml_status status = ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, (char *) data + offset_j, offset, chunk_size_j,
                     i_stop - i_start, chunk_size_j, chunk_size_full);
+                if (status != GGML_STATUS_SUCCESS) return status;
                 offset_j += chunk_size_j;
             }
             GGML_ASSERT(offset_j == chunk_size_full);
@@ -2182,29 +2250,37 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             // TODO other simple backend may be better
             ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
-            ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+            const enum ggml_status status = ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+            if (status != GGML_STATUS_SUCCESS) return status;
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
             for (size_t j = 0; j < n_backends; j++) {
                 if (split_state.ne[j] != 0) {
                     ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
                     const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+                    const enum ggml_status status = ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+                    if (status != GGML_STATUS_SUCCESS) return status;
                     break;
                 }
             }
         } break;
         default: {
-            GGML_ABORT("fatal error");
+            return GGML_STATUS_FAILED;
         }
     }
+    return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
+static enum ggml_status ggml_backend_meta_synchronize(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    enum ggml_status status = GGML_STATUS_SUCCESS;
     for (size_t i = 0; i < n_backends; i++) {
-        ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
+        enum ggml_status completed = ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
+        if (completed != GGML_STATUS_SUCCESS) {
+            status = completed;
+        }
     }
+    return status;
 }
 
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -2612,7 +2688,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             ggml_tensor * node_tmp = get_node_aux(node_dst);
             set_tmp_data(node_tmp, j_dst, i_buf);
 
-            ggml_backend_tensor_copy_async(bcj_src.backend, bcj_dst.backend, node_src, node_tmp);
+            const enum ggml_status copy_status = ggml_backend_tensor_copy_async(bcj_src.backend, bcj_dst.backend, node_src, node_tmp);
+            if (copy_status != GGML_STATUS_SUCCESS) return copy_status;
 
             ggml_tensor * node_red = get_node_aux(node_dst);
             node_red->view_src = node_dst->view_src == nullptr ? node_dst : node_dst->view_src;
@@ -2627,6 +2704,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             cgraph_aux->nodes[0] = node_red;
             cgraph_aux->n_nodes = 1;
             step_cgraphs[j_dst] = cgraph_aux;
+            return GGML_STATUS_SUCCESS;
         };
 
         size_t offset_j = n_backends/2;
@@ -2639,7 +2717,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // If n_backends is not a power of 2, fold in the excess prior to butterfly reduction:
         for (size_t j_src = 2*offset_j_max; j_src < n_backends; j_src++) {
             const size_t j_dst = j_src - 2*offset_j_max;
-            push_data(j_src, j_dst, i_buf);
+            const ggml_status copy_status = push_data(j_src, j_dst, i_buf);
+            if (copy_status != GGML_STATUS_SUCCESS) return copy_status;
             const ggml_status status = ggml_backend_graph_compute_async(backend_ctx->backend_configs[j_dst].backend, step_cgraphs[j_dst]);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
@@ -2656,7 +2735,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (j_other >= n_backends) {
                     continue;
                 }
-                push_data(j, j_other, i_buf);
+                const ggml_status copy_status = push_data(j, j_other, i_buf);
+                if (copy_status != GGML_STATUS_SUCCESS) return copy_status;
             }
 
             for (size_t j = 0; j < 2*offset_j_max; j++) {
@@ -2680,7 +2760,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
             ggml_tensor * node_src = bcj_src.cgraphs[i].cgraph_main->nodes[bcj_src.cgraphs[i].cgraph_main->n_nodes - 1];
             ggml_tensor * node_dst = bcj_dst.cgraphs[i].cgraph_main->nodes[bcj_dst.cgraphs[i].cgraph_main->n_nodes - 1];
-            ggml_backend_tensor_copy_async(bcj_src.backend, bcj_dst.backend, node_src, node_dst);
+            const enum ggml_status copy_status = ggml_backend_tensor_copy_async(bcj_src.backend, bcj_dst.backend, node_src, node_dst);
+            if (copy_status != GGML_STATUS_SUCCESS) return copy_status;
         }
 
         return GGML_STATUS_SUCCESS;
@@ -2706,7 +2787,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                const enum ggml_status comm_status = ggml_backend_noexcept_status([&]() {
+                    backend_allreduce_success = backend_ctx->comm_allreduce(
+                        backend_ctx->comm_ctx, nodes.data());
+                    return GGML_STATUS_SUCCESS;
+                });
+                if (comm_status != GGML_STATUS_SUCCESS) {
+                    return comm_status;
+                }
             }
 
             if (!backend_allreduce_success) {
@@ -2734,8 +2822,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_plan_update       = */ nullptr,
     /* .graph_plan_compute      = */ nullptr,
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
-    /* .event_record            = */ nullptr,
-    /* .event_wait              = */ nullptr,
+    /* .event_record_status     = */ nullptr,
+    /* .event_wait_status       = */ nullptr,
     /* .graph_optimize          = */ nullptr,
 };
 
