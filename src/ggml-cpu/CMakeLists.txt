@@ -82,7 +82,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     endif()
 
     option(OPENASR_Q8_0_SGEMM "Use only the converted Q8_0 multi-column llamafile path" OFF)
-    if (OPENASR_Q8_0_SGEMM AND GGML_LLAMAFILE)
+    option(OPENASR_F16_SGEMM "Use only the direct F16 x F32 multi-column llamafile path" OFF)
+    if ((OPENASR_Q8_0_SGEMM OR OPENASR_F16_SGEMM) AND GGML_LLAMAFILE)
         message(FATAL_ERROR "Selective and unrestricted llamafile dispatch are mutually exclusive")
     endif()
     if (OPENASR_Q8_0_SGEMM AND GGML_OPENMP_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
@@ -91,9 +92,23 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE OPENASR_Q8_0_SGEMM)
         set(GGML_LLAMAFILE ON) # local to this CPU variant
     endif()
+    set(openasr_f16_sgemm_enabled OFF)
+    if (OPENASR_F16_SGEMM AND GGML_OPENMP_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT CMAKE_CROSSCOMPILING
+            AND CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+            AND NOT BUILD_SHARED_LIBS
+            AND NOT (GGML_BLAS OR GGML_CANN OR GGML_CUDA OR GGML_ET OR GGML_HIP OR GGML_HRX
+                OR GGML_METAL OR GGML_MUSA OR GGML_RPC OR GGML_VIRTGPU OR GGML_SYCL OR GGML_VULKAN
+                OR GGML_WEBGPU OR GGML_ZDNN OR GGML_OPENCL OR GGML_HEXAGON OR GGML_ZENDNN OR GGML_OPENVINO)
+            AND (GGML_NATIVE OR (GGML_AVX2 AND GGML_F16C AND GGML_FMA
+                AND NOT (GGML_AVX_VNNI OR GGML_AVX512 OR GGML_AVX512_VBMI OR GGML_AVX512_VNNI OR GGML_AVX512_BF16))))
+        set(openasr_f16_sgemm_enabled ON)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE OPENASR_F16_SGEMM)
+    endif()
     if (GGML_LLAMAFILE)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_LLAMAFILE)
-
+    endif()
+    if (GGML_LLAMAFILE OR openasr_f16_sgemm_enabled)
         list(APPEND GGML_CPU_SOURCES
                     ggml-cpu/llamafile/sgemm.cpp
                     ggml-cpu/llamafile/sgemm.h)
