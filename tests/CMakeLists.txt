@@ -168,6 +168,21 @@ target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
 add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
+if (TARGET ggml-cpu AND NOT GGML_LLAMAFILE)
+    get_target_property(ggml_cpu_definitions ggml-cpu COMPILE_DEFINITIONS)
+    if ("OPENASR_F16_SGEMM" IN_LIST ggml_cpu_definitions)
+        add_executable(test-cpu-f16-sgemm test-cpu-f16-sgemm.c)
+        # Match the backend's compiled ISA without inheriting its dispatch definitions.
+        target_compile_options(test-cpu-f16-sgemm PRIVATE "$<TARGET_PROPERTY:ggml-cpu,COMPILE_OPTIONS>")
+        if (OPENASR_Q8_0_SGEMM AND NOT GGML_NATIVE)
+            target_compile_definitions(test-cpu-f16-sgemm PRIVATE EXPECT_SELECTIVE_Q8_0_SGEMM)
+        endif()
+        target_link_libraries(test-cpu-f16-sgemm PRIVATE ggml)
+        target_link_options(test-cpu-f16-sgemm PRIVATE "LINKER:--wrap=llamafile_sgemm")
+        add_test(NAME test-cpu-f16-sgemm COMMAND test-cpu-f16-sgemm)
+    endif()
+endif()
+
 if (GGML_VULKAN)
     # Vulkan registry/device/backend publication and teardown stress.
     set(TEST_TARGET test-backend-vulkan-lifecycle)

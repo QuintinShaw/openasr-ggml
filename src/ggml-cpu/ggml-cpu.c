@@ -52,7 +52,11 @@
 #undef GGML_USE_LLAMAFILE
 #endif
 
-#ifdef GGML_USE_LLAMAFILE
+#if defined(OPENASR_F16_SGEMM) && (!defined(__x86_64__) || !defined(__AVX2__) || !defined(__F16C__) || !defined(__FMA__))
+#undef OPENASR_F16_SGEMM
+#endif
+
+#if defined(GGML_USE_LLAMAFILE) || defined(OPENASR_F16_SGEMM)
 #include "llamafile/sgemm.h"
 #endif
 
@@ -1436,15 +1440,23 @@ void ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
     // TODO: extract to "extra_op"
-#if GGML_USE_LLAMAFILE
+#if GGML_USE_LLAMAFILE || defined(OPENASR_F16_SGEMM)
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
+#endif
 
-#ifndef OPENASR_Q8_0_SGEMM
-    const bool src1_cont = ggml_is_contiguous(src1);
-
-    if (!params->use_ref && src1_cont) {
+#if (GGML_USE_LLAMAFILE && !defined(OPENASR_Q8_0_SGEMM)) || defined(OPENASR_F16_SGEMM)
+    if (!params->use_ref && ggml_is_contiguous(src1)
+#ifdef OPENASR_F16_SGEMM
+            // The direct kernel uses row strides in elements, not bytes.
+            && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F16
+            && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32
+            && dst->type == GGML_TYPE_F32 && ne00 > 0 && ne11 > 1
+            && nb01 % nb00 == 0 && nb01/nb00 >= (size_t) ne00
+            && nb1 % nb0 == 0 && nb1/nb0 >= (size_t) ne01
+#endif
+            ) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1463,7 +1475,6 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 UseGgmlGemm1:;
-#endif // !OPENASR_Q8_0_SGEMM
 #endif
 
     if (src1->type != vec_dot_type) {
