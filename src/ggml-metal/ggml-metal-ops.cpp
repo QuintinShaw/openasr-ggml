@@ -522,6 +522,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_pool_2d(ctx, idx);
             } break;
+        case GGML_OP_ARGMAX_FIRST:
         case GGML_OP_ARGMAX:
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
@@ -6011,7 +6012,7 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     const int64_t nrows = ggml_nrows(op->src[0]);
 
     int npart = 1;
-    if (ne00 > N_ARGMAX_CHUNK) {
+    if (op->op == GGML_OP_ARGMAX && ne00 > N_ARGMAX_CHUNK) {
         npart = (int) std::min<int64_t>(N_ARGMAX_NPART_MAX, (ne00 + N_ARGMAX_CHUNK - 1)/N_ARGMAX_CHUNK);
     }
 
