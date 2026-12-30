@@ -18,20 +18,22 @@ kernel void kernel_im2col(
         uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-//    const int64_t IC = tgpg[0];
     const int64_t OH = tgpg[1];
-    const int64_t OW = tgpg[2];
+    const int64_t OW = args.OW;
 
     const int64_t KH = ntg[1];
     const int64_t KW = ntg[2];
 
-          int64_t in  = tpitg[0];
+          int64_t in  = args.N == 1 ? 0 : tpitg[0];
     const int64_t ikh = tpitg[1];
     const int64_t ikw = tpitg[2];
 
     const int64_t iic = tgpig[0];
     const int64_t ioh = tgpig[1];
-    const int64_t iow = tgpig[2];
+    const int64_t iow = args.N == 1 ? int64_t(tgpig[2])*ntg[0] + tpitg[0] : tgpig[2];
+    if (iow >= OW) {
+        return;
+    }
 
     const int64_t iiw = iow*args.s0 + ikw*args.d0 - args.p0;
     const int64_t iih = ioh*args.s1 + ikh*args.d1 - args.p1;
