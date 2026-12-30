@@ -1434,6 +1434,52 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#include "../../vnni-dispatch.h"
+#ifdef OPENASR_RUNTIME_VNNI
+__attribute__((target("avxvnni")))
+static float dot_q8_vex(const block_q8_0 *x, const block_q8_0 *y, int nb) {
+    // Initialize accumulator with zeros
+    __m256 acc = _mm256_setzero_ps();
+
+    // Main loop
+    for (int ib = 0; ib < nb; ++ib) {
+        // Compute combined scale for the block
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+        __m256i qx = _mm256_loadu_si256((const __m256i *)x[ib].qs);
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+
+        const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(),
+                _mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx)));
+
+        // Multiply q with scale and accumulate
+        acc = _mm256_fmadd_ps( d, q, acc );
+    }
+
+    return hsum_float_8(acc);
+}
+__attribute__((target("avx512vnni,avx512vl,avx512bw")))
+static float dot_q8_evex(const block_q8_0 *x, const block_q8_0 *y, int nb) {
+    // Initialize accumulator with zeros
+    __m256 acc = _mm256_setzero_ps();
+
+    // Main loop
+    for (int ib = 0; ib < nb; ++ib) {
+        // Compute combined scale for the block
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+        __m256i qx = _mm256_loadu_si256((const __m256i *)x[ib].qs);
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+
+        const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                _mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx)));
+
+        // Multiply q with scale and accumulate
+        acc = _mm256_fmadd_ps( d, q, acc );
+    }
+
+    return hsum_float_8(acc);
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -1452,6 +1498,11 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sumf = 0;
 
 #if defined(__AVX2__)
+#ifdef OPENASR_RUNTIME_VNNI
+    const int isa = openasr_q8_isa();
+    if (isa == 1) { *s = dot_q8_vex(x, y, nb); return; }
+    if (isa == 2) { *s = dot_q8_evex(x, y, nb); return; }
+#endif
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 
