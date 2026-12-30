@@ -24,6 +24,45 @@ kernel void kernel_openasr_cancel_dispatch(
     }
 }
 
+// Single group per row. Integer order preserves subnormals and non-finites
+// under fast math; signed zeros have identical keys. Zero means empty lane.
+kernel void kernel_argmax_first_f32(
+        constant ggml_metal_kargs_argmax & args,
+        device const uint * src,
+        device int * dst,
+        threadgroup uint2 * scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint nth [[threads_per_threadgroup]]) {
+    src += row * args.nb01 / sizeof(uint);
+    uint2 best = uint2(0);
+    for (uint i = tid; i < uint(args.ne00); i += nth) {
+        const uint bits = src[i];
+        const uint mag = bits & 0x7fffffffu;
+        const uint key = mag >= 0x7f800000u ? 0xffffffffu :
+                         (bits >> 31) ? 0x80000000u - mag : 0x80000000u + mag;
+        if (key > best.x) {
+            best = uint2(key, i);
+        }
+    }
+    uint key = simd_max(best.x);
+    uint col = simd_min(best.x == key ? best.y : 0xffffffffu);
+    if (lane == 0) {
+        scratch[sg] = uint2(key, col);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        best = lane < nth/N_SIMDWIDTH ? scratch[lane] : uint2(0);
+        key = simd_max(best.x);
+        col = simd_min(best.x == key ? best.y : 0xffffffffu);
+        if (lane == 0) {
+            dst[row] = key == 0xffffffffu ? -1 : int(col);
+        }
+    }
+}
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,

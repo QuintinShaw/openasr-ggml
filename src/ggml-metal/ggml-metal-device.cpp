@@ -1669,7 +1669,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_meta
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_argmax_%s", ggml_type_name(op->src[0]->type));
+    snprintf(base, 256, "kernel_argmax_%s%s", op->op == GGML_OP_ARGMAX_FIRST ? "first_" : "", ggml_type_name(op->src[0]->type));
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
